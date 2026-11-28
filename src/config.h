@@ -23,12 +23,17 @@ namespace edpe {
 extern const char* const kVersion;
 
 inline bool isRunningInEliteProcess() {
-    wchar_t modulePath[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
-    if (!len || len >= MAX_PATH) return false;
-    std::wstring filename = std::filesystem::path(modulePath).filename().wstring();
-    for (auto& ch : filename) ch = static_cast<wchar_t>(towlower(ch));
-    return filename.find(L"elitedangerous") != std::wstring::npos;
+    // The process image never changes, so resolve it once: this is called from per-call hooks
+    // (Unmap, OMSetRenderTargets), where the path lookup and string work cost about 200 ns.
+    static const bool s_isElite = [] {
+        wchar_t modulePath[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
+        if (!len || len >= MAX_PATH) return false;
+        std::wstring filename = std::filesystem::path(modulePath).filename().wstring();
+        for (auto& ch : filename) ch = static_cast<wchar_t>(towlower(ch));
+        return filename.find(L"elitedangerous") != std::wstring::npos;
+    }();
+    return s_isElite;
 }
 
 // Used to apply Proton/Wine on Linux compatibility defaults (e.g. DirectInput keyboard proxy).
