@@ -19,6 +19,7 @@
 #include "ngx_context.h"
 #include "config.h"
 #include "cb_map_bounce.h"
+#include "map_census.h"
 #include "ui_layer.h"
 #include "ui.h"
 #include "jitter_logger.h"
@@ -7931,8 +7932,10 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
         s_in_edpe_present.load(std::memory_order_acquire) ||
         !map_hook_active.load(std::memory_order_acquire) ||
         !isObservedImmediateContext(context)) {
+        edpe::mapcensus::count(edpe::mapcensus::MapPath::NotObserved);
         return result;
     }
+    if (edpe::mapcensus::active()) edpe::mapcensus::describe(resource, type);
     ID3D11Resource* target = scene_map_target.load(std::memory_order_acquire);
     bool is_scene_cb = (resource == target);
     if (is_scene_cb && !isConstantBufferOfWidth(resource, 5376u, true)) {
@@ -7945,6 +7948,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
     const bool jitterActive = ContextCensusIsJitterActive();
     if (!is_scene_cb && !jitterActive && target != nullptr &&
         !vs_buffer_probe_active.load(std::memory_order_relaxed)) {
+        edpe::mapcensus::count(edpe::mapcensus::MapPath::JitterOffSkip);
         return result;
     }
     UINT dot_cb_bytes = (is_scene_cb || !jitterActive) ? 0u : getCachedDotCbByteWidth(resource);
@@ -7955,6 +7959,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
     }
     if (!is_scene_cb && dot_cb_bytes == 0) {
         if (isResourceCachedRejected(resource)) {
+            edpe::mapcensus::count(edpe::mapcensus::MapPath::RejectedCached);
             return result;
         }
         const bool probe_active = vs_buffer_probe_active.load(std::memory_order_relaxed);
@@ -7975,6 +7980,7 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
                     if (probe_active) clearTrackedMappedBuffersExcept(buffer);
                     target = buffer;
                     is_scene_cb = true;
+                    edpe::mapcensus::count(edpe::mapcensus::MapPath::MissScene);
                     if (!had_target && !scene_maps_before_bind.load(std::memory_order_relaxed)) {
                         scene_maps_before_bind.fetch_add(1, std::memory_order_relaxed);
                         EdpeLog(L"EDPE: scene constant buffer target discovered via Map()");
@@ -7986,14 +7992,21 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
                            (desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)) {
                     cacheDotCbResource(resource, desc.ByteWidth);
                     dot_cb_bytes = desc.ByteWidth;
+                    edpe::mapcensus::count(edpe::mapcensus::MapPath::MissDot);
                 } else {
                     cacheRejectedResource(resource);
+                    edpe::mapcensus::count(edpe::mapcensus::MapPath::MissRejected);
                 }
                 buffer->Release();
             }
         } else {
             cacheRejectedResource(resource);
+            edpe::mapcensus::count(edpe::mapcensus::MapPath::MissNonBuffer);
         }
+    } else if (is_scene_cb) {
+        edpe::mapcensus::count(edpe::mapcensus::MapPath::Scene);
+    } else {
+        edpe::mapcensus::count(edpe::mapcensus::MapPath::DotCached);
     }
     if (is_scene_cb) {
         ensureCbMapBounceConfigured();
@@ -8054,10 +8067,12 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
             forward(context, resource, subresource);
         }
     };
-    if (!s_in_edpe_present.load(std::memory_order_acquire) &&
+    const bool unmapObserved = !s_in_edpe_present.load(std::memory_order_acquire) &&
         unmap_hook_active.load(std::memory_order_acquire) &&
         resource &&
-        isObservedImmediateContext(context)) {
+        isObservedImmediateContext(context);
+    if (!unmapObserved) edpe::mapcensus::count(edpe::mapcensus::UnmapPath::NotObserved);
+    if (unmapObserved) {
         ID3D11Resource* target = scene_map_target.load(std::memory_order_acquire);
         const bool jitterActive = ContextCensusIsJitterActive();
         const auto cur_frame = last_present_frame.load(std::memory_order_relaxed);
@@ -8067,12 +8082,14 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
             clearCb0JitterStateForResource(resource);
             const auto lastJitterFrame = s_last_jitter_active_frame.load(std::memory_order_relaxed);
             if (lastJitterFrame == ~0ull || cur_frame > lastJitterFrame + 4ull) {
+                edpe::mapcensus::count(edpe::mapcensus::UnmapPath::JitterOffEarly);
                 forwardUnmap();
                 rearmHudDrawProbeFast(context);
                 return;
             }
         }
         if (resource != target && isResourceCachedRejected(resource)) {
+            edpe::mapcensus::count(edpe::mapcensus::UnmapPath::RejectedCached);
             forwardUnmap();
             rearmHudDrawProbeFast(context);
             return;
@@ -8088,6 +8105,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
                 ++s_ustat.noMapped;
             }
+            edpe::mapcensus::count(edpe::mapcensus::UnmapPath::NoMapped);
             forwardUnmap();
             rearmHudDrawProbeFast(context);
             return;
@@ -8113,6 +8131,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
         }
         if (isTransposeProjectionCbWidth(mapped_byte_width) &&
             !couldBeTransposeProjection208(static_cast<const float*>(mapped_ptr))) {
+            edpe::mapcensus::count(edpe::mapcensus::UnmapPath::TransposeReject);
             clearCb0JitterStateForResource(resource);
             forwardUnmap();
             rearmHudDrawProbeFast(context);
@@ -8123,12 +8142,18 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
              s_scene_window_closed_frame.load(std::memory_order_acquire) == cur_frame ||
              !couldBeAuxiliaryCameraCb(static_cast<const float*>(mapped_ptr),
                                        static_cast<size_t>(mapped_byte_width) / sizeof(float)))) {
+            edpe::mapcensus::count(edpe::mapcensus::UnmapPath::AuxReject);
             forwardUnmap();
             rearmHudDrawProbeFast(context);
             return;
         }
         std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
         edpe::ScopedProfileTimer profTimer(edpe::ProfileZone::MapUnmap);
+        if (edpe::mapcensus::active()) {
+            if (isTransposeProjectionCbWidth(mapped_byte_width)) edpe::mapcensus::count(edpe::mapcensus::UnmapPath::Full208);
+            else if (mapped_byte_width >= 272 && mapped_byte_width <= 4096) edpe::mapcensus::count(edpe::mapcensus::UnmapPath::FullAux);
+            else edpe::mapcensus::count(edpe::mapcensus::UnmapPath::FullScene);
+        }
         if (mapped_ptr && isTransposeProjectionCbWidth(mapped_byte_width)) {
             {
                 SubProfScope subProf208(SubZone::Unmap208);

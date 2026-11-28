@@ -1,6 +1,7 @@
 #include "d3d11_proxy.h"
 #include "config.h"
 #include "cpu_timing.h"
+#include "map_census.h"
 #include "crash_logger.h"
 #include "log.h"
 #include "system_dll.h"
@@ -303,7 +304,9 @@ HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_
         cpuTimer.mark(Step::Limiter);
     }
     wchar_t cpuMsg[1024];
-    if (edpe::cputiming::endFrame(cpuMsg, 1024)) EdpeLog(cpuMsg);
+    const bool cpuLogged = edpe::cputiming::endFrame(cpuMsg, 1024);
+    if (cpuLogged) EdpeLog(cpuMsg);
+    if (edpe::mapcensus::endFrame(cpuLogged, cpuMsg, 1024)) EdpeLog(cpuMsg);
     return result;
 }
 

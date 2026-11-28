@@ -1,0 +1,166 @@
+#pragma once
+
+// Developer mode only: which path each Map and Unmap takes through EDPE's hooks, and what was mapped, counted on
+// one frame in cputiming::kSampleInterval (a different frame from the CPU-timed one, so the extra resource queries
+// here never land in the timing). Used to give out-of-game benchmarks the game's real buffer mix.
+//
+// Off unless cputiming is enabled (DEV=1); otherwise each call costs one relaxed atomic load.
+
+#include <d3d11.h>
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cwchar>
+
+#include "cpu_timing.h"
+
+namespace edpe::mapcensus {
+
+// Where observedMap returned.
+enum class MapPath : uint32_t {
+    NotObserved,     // failed map, other context, hook inactive or inside EDPE's Present work
+    JitterOffSkip,   // jitter inactive and the scene buffer already known
+    Scene,           // the 5376-byte scene constant buffer
+    DotCached,       // camera-candidate constant buffer from the accepted cache
+    RejectedCached,  // rejected cache hit
+    MissScene,       // classified now: scene buffer
+    MissDot,         // classified now: camera candidate
+    MissRejected,    // classified now: rejected buffer
+    MissNonBuffer,   // classified now: not a buffer
+    Count
+};
+
+// Where observedUnmap returned.
+enum class UnmapPath : uint32_t {
+    NotObserved,     // other context, hook inactive, inside EDPE's Present work
+    JitterOffEarly,  // jitter inactive for more than 4 frames and not the scene buffer
+    RejectedCached,  // rejected cache hit
+    NoMapped,        // no tracked mapping for the resource
+    TransposeReject, // 208-byte buffer that is not a transposed projection
+    AuxReject,       // 272-4096-byte buffer that is not an auxiliary camera
+    Full208,         // full transposed-projection path
+    FullScene,       // full scene-buffer parse
+    FullAux,         // full auxiliary-camera path
+    Count
+};
+
+// What was mapped (every Map on the observed immediate context, before EDPE's classification).
+enum class MapKind : uint32_t {
+    CbSmall,     // dynamic constant buffer < 272 bytes, not 192 or 208
+    Cb192_208,   // 192- or 208-byte constant buffer
+    CbMid,       // 272-4096-byte constant buffer
+    Cb5376,      // 5376-byte constant buffer
+    CbLarge,     // other constant buffer > 4096 bytes
+    Vertex,      // buffer bound as vertex buffer
+    Index,       // buffer bound as index buffer
+    OtherBuffer, // other buffer (structured, staging, ...)
+    Texture,     // any texture
+    Count
+};
+
+enum class MapType : uint32_t { WriteDiscard, WriteNoOverwrite, Read, Other, Count };
+
+struct State {
+    std::atomic<bool> censusFrame{false};
+    std::atomic<uint32_t> map[static_cast<uint32_t>(MapPath::Count)]{};
+    std::atomic<uint32_t> unmap[static_cast<uint32_t>(UnmapPath::Count)]{};
+    std::atomic<uint32_t> kind[static_cast<uint32_t>(MapKind::Count)]{};
+    std::atomic<uint32_t> type[static_cast<uint32_t>(MapType::Count)]{};
+    uint32_t frames = 0;  // census frames in the current window (render thread)
+};
+
+inline State& state() {
+    static State s;
+    return s;
+}
+
+inline bool active() { return state().censusFrame.load(std::memory_order_relaxed); }
+
+inline void count(MapPath p) {
+    if (active()) state().map[static_cast<uint32_t>(p)].fetch_add(1, std::memory_order_relaxed);
+}
+
+inline void count(UnmapPath p) {
+    if (active()) state().unmap[static_cast<uint32_t>(p)].fetch_add(1, std::memory_order_relaxed);
+}
+
+// Records the resource kind and map type. Queries the resource, so call it only when active().
+inline void describe(ID3D11Resource* resource, D3D11_MAP mapType) {
+    State& s = state();
+    MapType t = MapType::Other;
+    if (mapType == D3D11_MAP_WRITE_DISCARD) t = MapType::WriteDiscard;
+    else if (mapType == D3D11_MAP_WRITE_NO_OVERWRITE) t = MapType::WriteNoOverwrite;
+    else if (mapType == D3D11_MAP_READ || mapType == D3D11_MAP_READ_WRITE) t = MapType::Read;
+    s.type[static_cast<uint32_t>(t)].fetch_add(1, std::memory_order_relaxed);
+    if (!resource) return;
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    resource->GetType(&dim);
+    MapKind k = MapKind::Texture;
+    if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        ID3D11Buffer* buffer = nullptr;
+        if (FAILED(resource->QueryInterface(__uuidof(ID3D11Buffer), reinterpret_cast<void**>(&buffer)))) return;
+        D3D11_BUFFER_DESC d{};
+        buffer->GetDesc(&d);
+        buffer->Release();
+        if (d.BindFlags & D3D11_BIND_CONSTANT_BUFFER) {
+            if (d.ByteWidth == 192 || d.ByteWidth == 208) k = MapKind::Cb192_208;
+            else if (d.ByteWidth == 5376) k = MapKind::Cb5376;
+            else if (d.ByteWidth < 272) k = MapKind::CbSmall;
+            else if (d.ByteWidth <= 4096) k = MapKind::CbMid;
+            else k = MapKind::CbLarge;
+        } else if (d.BindFlags & D3D11_BIND_VERTEX_BUFFER) {
+            k = MapKind::Vertex;
+        } else if (d.BindFlags & D3D11_BIND_INDEX_BUFFER) {
+            k = MapKind::Index;
+        } else {
+            k = MapKind::OtherBuffer;
+        }
+    }
+    s.kind[static_cast<uint32_t>(k)].fetch_add(1, std::memory_order_relaxed);
+}
+
+// Call once per presented frame right after cputiming::endFrame (same window). Moves the census to the frame
+// halfway between two timed frames. When `logNow` is true (endFrame just produced its line), fills `out` with the
+// per-frame averages and returns true.
+inline bool endFrame(bool logNow, wchar_t* out, size_t outCount) {
+    State& s = state();
+    const auto& t = cputiming::state();
+    if (!t.enabled.load(std::memory_order_relaxed)) {
+        s.censusFrame.store(false, std::memory_order_relaxed);
+        return false;
+    }
+    if (s.censusFrame.load(std::memory_order_relaxed)) ++s.frames;
+    // cputiming has already advanced its frame counter for the next frame.
+    s.censusFrame.store(t.frames % cputiming::kSampleInterval == cputiming::kSampleInterval / 2,
+                        std::memory_order_relaxed);
+    if (!logNow) return false;
+    const double n = s.frames ? static_cast<double>(s.frames) : 1.0;
+    auto m = [&](MapPath p) { return s.map[static_cast<uint32_t>(p)].exchange(0, std::memory_order_relaxed) / n; };
+    auto u = [&](UnmapPath p) { return s.unmap[static_cast<uint32_t>(p)].exchange(0, std::memory_order_relaxed) / n; };
+    auto k = [&](MapKind p) { return s.kind[static_cast<uint32_t>(p)].exchange(0, std::memory_order_relaxed) / n; };
+    auto y = [&](MapType p) { return s.type[static_cast<uint32_t>(p)].exchange(0, std::memory_order_relaxed) / n; };
+    const uint32_t frames = s.frames;
+    s.frames = 0;
+    std::swprintf(out, outCount,
+        L"EDPE map census (%u frames, per frame): map [notObserved %.0f jitterOffSkip %.0f scene %.0f dotCached %.0f "
+        L"rejectedCached %.0f missScene %.0f missDot %.0f missRejected %.0f missNonBuffer %.0f] "
+        L"unmap [notObserved %.0f jitterOffEarly %.0f rejectedCached %.0f noMapped %.0f transposeReject %.0f "
+        L"auxReject %.0f full208 %.0f fullScene %.0f fullAux %.0f] "
+        L"kind [cbSmall %.0f cb192_208 %.0f cbMid %.0f cb5376 %.0f cbLarge %.0f vertex %.0f index %.0f "
+        L"otherBuffer %.0f texture %.0f] type [discard %.0f noOverwrite %.0f read %.0f other %.0f]",
+        frames,
+        m(MapPath::NotObserved), m(MapPath::JitterOffSkip), m(MapPath::Scene), m(MapPath::DotCached),
+        m(MapPath::RejectedCached), m(MapPath::MissScene), m(MapPath::MissDot), m(MapPath::MissRejected),
+        m(MapPath::MissNonBuffer),
+        u(UnmapPath::NotObserved), u(UnmapPath::JitterOffEarly), u(UnmapPath::RejectedCached),
+        u(UnmapPath::NoMapped), u(UnmapPath::TransposeReject), u(UnmapPath::AuxReject), u(UnmapPath::Full208),
+        u(UnmapPath::FullScene), u(UnmapPath::FullAux),
+        k(MapKind::CbSmall), k(MapKind::Cb192_208), k(MapKind::CbMid), k(MapKind::Cb5376), k(MapKind::CbLarge),
+        k(MapKind::Vertex), k(MapKind::Index), k(MapKind::OtherBuffer), k(MapKind::Texture),
+        y(MapType::WriteDiscard), y(MapType::WriteNoOverwrite), y(MapType::Read), y(MapType::Other));
+    return true;
+}
+
+}  // namespace edpe::mapcensus
