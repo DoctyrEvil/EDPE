@@ -15877,6 +15877,16 @@ extern "C" BOOL WINAPI EdpeGetJitterEnabled() {
     return ContextCensusGetJitterEnabled() ? TRUE : FALSE;
 }
 
+// Test harness only: installs the draw hooks that EDPE otherwise installs once it has recognised Elite's
+// scene passes, so out-of-game benchmarks can measure the per-draw path. The hooks stay while reconstruction
+// is active (ContextCensusOnPresent removes them when it is not). Returns TRUE when the hooks are installed.
+extern "C" BOOL WINAPI EdpeBeginDrawHooksForTest() {
+    std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
+    beginHudDrawProbe();
+    hud_draw_probe_active.store(true, std::memory_order_relaxed);
+    return hud_draw_hook_mask != 0 ? TRUE : FALSE;
+}
+
 extern "C" void WINAPI EdpeSetJitterTestOverride(BOOL override) {
     ContextCensusSetJitterTestOverride(override != FALSE);
 }
