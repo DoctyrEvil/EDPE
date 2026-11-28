@@ -6600,7 +6600,7 @@ static inline bool isHudDrawInterceptWindowActive() {
     if (g_is_evaluating_upscaler.load(std::memory_order_relaxed)) return false;
     if (motion_pair_active || draw_probe_active.load(std::memory_order_relaxed)) return true;
     if (!hud_draw_probe_active.load(std::memory_order_relaxed) || s_upscale_evaluated_this_frame) return false;
-    if (!edpe::UpscalerManager::instance().isReconstructionActive() &&
+    if (!edpe::UpscalerManager::reconstructionActiveFast() &&
         !s_jitter_debug_view.load(std::memory_order_relaxed) &&
         !s_hud_debug_view.load(std::memory_order_relaxed)) return false;
     const auto cur = last_present_frame.load(std::memory_order_relaxed);
@@ -6825,7 +6825,7 @@ static void tryCaptureDynamicViewmodelDrawInstanced(ID3D11DeviceContext* context
     if (!context || !forward || g_is_evaluating_upscaler.load(std::memory_order_relaxed)) return;
     if (s_upscale_evaluated_this_frame) { edpe::mapcensus::count(edpe::mapcensus::DrawPath::AfterUpscale); return; }
     if (instance_count != 1u || index_count < 3u || index_count > 250000u) { edpe::mapcensus::count(edpe::mapcensus::DrawPath::Shape); return; }
-    if (!edpe::UpscalerManager::instance().isReconstructionActive() &&
+    if (!edpe::UpscalerManager::reconstructionActiveFast() &&
         !edpe::FgRuntime::instance().isMotionNeeded()) { edpe::mapcensus::count(edpe::mapcensus::DrawPath::NoReconstruction); return; }
 
     const auto cur = last_present_frame.load(std::memory_order_relaxed);
@@ -6853,7 +6853,7 @@ static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     if (!context || !forward || g_is_evaluating_upscaler.load(std::memory_order_relaxed)) return;
     if (s_upscale_evaluated_this_frame) { edpe::mapcensus::count(edpe::mapcensus::DrawPath::AfterUpscale); return; }
     if (index_count < 3u || index_count > 250000u) { edpe::mapcensus::count(edpe::mapcensus::DrawPath::Shape); return; }
-    if (!edpe::UpscalerManager::instance().isReconstructionActive() &&
+    if (!edpe::UpscalerManager::reconstructionActiveFast() &&
         !edpe::FgRuntime::instance().isMotionNeeded()) { edpe::mapcensus::count(edpe::mapcensus::DrawPath::NoReconstruction); return; }
     const auto cur = last_present_frame.load(std::memory_order_relaxed);
     // [Pipeline] DrawHookFastPath: once this frame's weapon-motion frame has begun, a draw without a viewmodel stencil
@@ -15907,7 +15907,7 @@ bool ContextCensusIsJitterActive() {
     if (s_jitter_debug_view.load(std::memory_order_relaxed)) return true;
     if (last_present_frame.load(std::memory_order_relaxed) < s_jitter_standdown_until.load(std::memory_order_relaxed)) return false;
     if (edpe::cobra_camera::frameWindow().mapModeActive.load(std::memory_order_relaxed)) return false;
-    return edpe::UpscalerManager::instance().isReconstructionActive();
+    return edpe::UpscalerManager::reconstructionActiveFast();
 }
 
 void ContextCensusGetActiveJitter(float* pixelX, float* pixelY, float* ndcX, float* ndcY,

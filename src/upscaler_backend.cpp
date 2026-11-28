@@ -1109,6 +1109,7 @@ void UpscalerManager::shutdown() {
     context_ = nullptr;
     currentBackendType_ = UpscalerBackend::None;
     currentMode_ = UpscaleMode::Native;
+    publishReconstructionActive();
     diagnostics_ = {};
     swprintf_s(diagnostics_.statusMessage, L"Upscaler shut down");
 }
@@ -1208,6 +1209,7 @@ bool UpscalerManager::setBackend(UpscalerBackend backend) {
     }
 
     currentBackendType_ = backend;
+    publishReconstructionActive();
     pendingReset_ = true;
     evalCount_ = 0;
 
@@ -1230,6 +1232,7 @@ bool UpscalerManager::setMode(UpscaleMode mode) {
     }
 
     currentMode_ = mode;
+    publishReconstructionActive();
     pendingReset_ = true;
 
     wchar_t message[128];

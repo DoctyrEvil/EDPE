@@ -261,6 +261,12 @@ public:
         return currentBackendType_ != UpscalerBackend::None && currentMode_ != UpscaleMode::Native;
     }
 
+    // Same answer as isReconstructionActive(), without the call to instance() (an out-of-line function with a
+    // thread-safe static) and the field loads. For the per-draw hooks; updated wherever the backend or mode changes.
+    static bool reconstructionActiveFast() {
+        return s_reconstructionActive_.load(std::memory_order_relaxed);
+    }
+
     bool hasEvaluated() const { return evalCount_ > 0; }
 
     // Dispatches temporal reconstruction. Fails open on any error.
@@ -325,6 +331,10 @@ private:
 
     UpscalerBackend currentBackendType_ = UpscalerBackend::None;
     UpscaleMode currentMode_ = UpscaleMode::Native;
+    inline static std::atomic<bool> s_reconstructionActive_{false};
+    void publishReconstructionActive() {
+        s_reconstructionActive_.store(isReconstructionActive(), std::memory_order_relaxed);
+    }
     bool pendingReset_ = false;
 
     NullUpscalerBackend nullBackend_;
