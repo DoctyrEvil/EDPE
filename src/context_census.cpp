@@ -20,6 +20,7 @@
 #include "config.h"
 #include "cb_map_bounce.h"
 #include "map_census.h"
+#include "scene_capture.h"
 #include "ui_layer.h"
 #include "ui.h"
 #include "jitter_logger.h"
@@ -8109,6 +8110,11 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
             forwardUnmap();
             rearmHudDrawProbeFast(context);
             return;
+        }
+        if (edpe::scenecapture::active() &&
+            (mapped_byte_width == 5376 || isTransposeProjectionCbWidth(mapped_byte_width) ||
+             (mapped_byte_width >= 272 && mapped_byte_width <= 4096))) {
+            edpe::scenecapture::record(mapped_ptr, mapped_byte_width, jitterActive);
         }
         if (s_cb_map_bounce.needsAutoProbe() &&
             edpe::CbMapBounce::isEligibleByteWidth(mapped_byte_width)) {

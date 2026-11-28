@@ -2,6 +2,7 @@
 #include "config.h"
 #include "cpu_timing.h"
 #include "map_census.h"
+#include "scene_capture.h"
 #include "crash_logger.h"
 #include "log.h"
 #include "system_dll.h"
@@ -307,6 +308,7 @@ HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_
     const bool cpuLogged = edpe::cputiming::endFrame(cpuMsg, 1024);
     if (cpuLogged) EdpeLog(cpuMsg);
     if (edpe::mapcensus::endFrame(cpuLogged, cpuMsg, 1024)) EdpeLog(cpuMsg);
+    edpe::scenecapture::onPresent();
     return result;
 }
 
