@@ -18,6 +18,8 @@
 //   RunStress=0      1 = provider switch stress test (plus a settle block) after the measurements
 //   StressFrames=600
 //   AutoExit=0       1 = close the game after the autorun report is written
+//   AutoCapture=0    1 = start one scripted capture (CaptureProvider, see capture_section.inc) after StartDelay
+//                    frames instead of the self-test; ignored when AutoRun=1
 //   Build=<text>     free-text build identifier copied into the report (the driver script writes branch@commit)
 #include "edpe_debug_api.h"
 
@@ -44,6 +46,8 @@ HMODULE g_self = nullptr;
 struct Settings {
     bool autoRun = false;
     bool autoExit = false;
+    bool autoCapture = false;
+    int captureProvider = EDPE_DEBUG_PROVIDER_FSR4;
     bool includeTaa = true;
     bool runStress = false;
     int startDelay = 300;
@@ -69,6 +73,8 @@ void loadSettings() {
     };
     g_cfg.autoRun = num(L"AutoRun", 0) != 0;
     g_cfg.autoExit = num(L"AutoExit", 0) != 0;
+    g_cfg.autoCapture = num(L"AutoCapture", 0) != 0;
+    g_cfg.captureProvider = num(L"CaptureProvider", 4) == 31 ? EDPE_DEBUG_PROVIDER_FSR31 : EDPE_DEBUG_PROVIDER_FSR4;
     g_cfg.includeTaa = num(L"IncludeTaa", 1) != 0;
     g_cfg.runStress = num(L"RunStress", 0) != 0;
     g_cfg.startDelay = std::max(0, num(L"StartDelay", 300));
@@ -634,9 +640,14 @@ void tick() {
     if (!g_host) return;
     if (g_host->hasEvaluated()) ++g_evalFrames; else g_evalFrames = 0;
 
-    if (g_cfg.autoRun && !g_autoRunDone && g_run.state == RunState::Idle && g_evalFrames >= g_cfg.startDelay) {
-        g_autoRunDone = true;
-        startRun(true);
+    if (!g_autoRunDone && g_run.state == RunState::Idle && !g_cap.active && g_evalFrames >= g_cfg.startDelay) {
+        if (g_cfg.autoRun) {
+            g_autoRunDone = true;
+            startRun(true);
+        } else if (g_cfg.autoCapture) {
+            g_autoRunDone = true;
+            startCapture(g_cfg.captureProvider);
+        }
     }
 
     tickRun();

@@ -57,7 +57,7 @@ cd <your EDPE checkout>            # on the tools/edpe-debug branch, or any chec
 | `Status` | Prints the resolved paths, whether the game is running, whether a test build is deployed, the available builds and which tools are found. Changes nothing. |
 | `Build` | Builds `-Ref` (default: the commit checked out in `-RepoDir`) with the hook and module into `<WorkDir>\builds\<commit>`. |
 | `Deploy` | Builds if no archive exists (unless `-NoBuild`), backs up the files it manages, copies the build, patches `edpe.ini` and writes `edpe_debug.ini`. The game must be closed. |
-| `Collect` | Copies self-test reports, capture folders, `edpe.log`, `edpe.ini` and `edpe_debug.ini` that were not collected before into `<OutDir>\<stamp>-<build>\`, and writes `summary.csv`. |
+| `Collect` | Copies self-test reports, capture folders, `edpe.log`, `edpe.ini` and `edpe_debug.ini` that were not collected before into `<OutDir>\<stamp>-<build>\`, and writes `summary.csv` and `environment.txt` (see below). The folder is named after the build in `edpe_debug.ini` at collect time; each report names its own build. |
 | `Restore` | Removes the files `Deploy` put in the game folder and puts the backed-up originals back. |
 
 ### Where things go
@@ -66,7 +66,9 @@ cd <your EDPE checkout>            # on the tools/edpe-debug branch, or any chec
 |---|---|---|
 | EDPE checkout | The repository that contains the script | `-RepoDir` |
 | Game folder | `$env:EDPE_GAME_DIR`, then the Steam library | `-GameDir` |
-| Worktree, build archive, backups | `%LOCALAPPDATA%\edpe-test` | `-WorkDir` |
+| Worktree, build archive, backups | `$env:EDPE_TEST_DIR`, then `%LOCALAPPDATA%\edpe-test` | `-WorkDir` |
+
+Set `EDPE_TEST_DIR` if the script also runs from a packaged (MSIX) app, such as an AI coding assistant's desktop app. Those apps redirect writes under `%LOCALAPPDATA%` to a private folder, so a build or backup made from the app is invisible to a normal terminal.
 | Results | `.\edpe-test-results` | `-OutDir` |
 | `external/` | `<RepoDir>\external` | `-ExternalDir` |
 
@@ -101,6 +103,8 @@ Output files, beside `dxgi.dll`: `edpe-selftest-<date>-<time>-mode<N>.txt` and `
 
 The module runs a whole FG experiment and records it with PresentMon, so no timing is done by hand. Start it from the F5 menu: "EDPE Developer Tests", then "Capture: FSR 4.1.2" or "Capture: FSR 3.1.2". The menu can be closed afterwards. A beep marks each phase.
 
+Or deploy with `-Capture` (and optionally `-CaptureProvider FSR31`, `-CaptureSequence`, `-PresentMonPath`): the module then starts one capture by itself after `-StartDelay` upscaler frames (`AutoCapture=1`). `-Capture` and `-AutoRun` cannot be combined. Run a capture in a fresh game session, before any self-test, so the first phase shows the session's own frame pacing.
+
 1. It selects the provider and turns FG off, then starts PresentMon attached to the game process with `--qpc_time_ms`.
 2. It walks `CaptureSequence`, switching FG with the same call as the menu, and logs every transition and a marker each second to `events.csv` with the QPC time in milliseconds (the clock PresentMon writes).
 3. It restores FG, the backend and the provider, and waits for PresentMon to finish.
@@ -109,7 +113,8 @@ Keys in `edpe_debug.ini`, section `[Debug]`, set with `-DebugKey 'Key=Value'`:
 
 | Key | Meaning |
 |---|---|
-| `CaptureProvider` | `4` = AMD FSR 4.1.2, `31` = AMD FSR 3.1.2 |
+| `AutoCapture` | `1` = start one capture after `StartDelay` frames (written by `-Capture`); ignored when `AutoRun=1` |
+| `CaptureProvider` | `4` = AMD FSR 4.1.2, `31` = AMD FSR 3.1.2. Used by `AutoCapture` |
 | `CaptureSequence` | Phases as `state:seconds[:menu]`, for example `off:15:m1,on:15:m0`. `m1` opens the F5 menu for the phase and `m0` closes it. Without a suffix the menu is left alone. Default: `off:15:m1,off:20:m0,off:20:m1,on:15:m0,off:20:m0,off:20:m1` |
 | `CaptureSettle` | Seconds with FG off before the schedule. Default 3 |
 | `PresentMonPath` | Default `C:\Program Files\AMD\CNext\CNext\PresentMon-x64.exe` |
@@ -121,6 +126,10 @@ python tools\edpe_debug\analyze_capture.py "<capture folder>" --timeline
 ```
 
 The table lists, per phase: FG state, present modes, fps, frame time p99 and max, displayed frame time, a cadence figure (standard deviation of the displayed frame time over its mean), display latency, and when in the phase the present mode last changed. The share of frames that were never displayed is reported as well.
+
+### Environment check
+
+`Collect` writes `environment.txt` beside the results: Windows version, GPU, driver version, refresh rate, known overlay processes and ReShade files in the game folder. For each capture it also reports the share of frames never displayed in the first phase (FG off), and flags it `DEGRADED` above 5%. A healthy windowed session displays nearly every frame there. On 2026-11-28 a session showed 20 to 40% before FG ever ran, on two different builds, so a capture with that flag measures the machine's state rather than the code.
 
 ## DRED
 

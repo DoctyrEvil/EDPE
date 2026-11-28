@@ -27,7 +27,9 @@ EDPE checkout to build from. Default: the repository that contains this script.
 Folder with EliteDangerous64.exe. Default: $env:EDPE_GAME_DIR, then the Steam library (registry + libraryfolders.vdf).
 
 .PARAMETER WorkDir
-Throwaway worktree, build archive and game-file backups. Default: $env:LOCALAPPDATA\edpe-test.
+Throwaway worktree, build archive and game-file backups. Default: $env:EDPE_TEST_DIR, then $env:LOCALAPPDATA\edpe-test.
+Set EDPE_TEST_DIR when the script also runs from a packaged (MSIX) app: such apps redirect writes under
+%LOCALAPPDATA% to a private folder, so a normal terminal would not see the same archives and backups.
 
 .PARAMETER OutDir
 Where Collect writes results. Default: .\edpe-test-results
@@ -47,6 +49,19 @@ Times the option list runs (module default 2). 0 keeps the default.
 .PARAMETER RunStress
 Add the provider switch stress test and a settle block after the measurements.
 
+.PARAMETER Capture
+Start one scripted frame generation capture after StartDelay frames instead of the self-test (AutoCapture=1).
+PresentMon must be installed; see -PresentMonPath. Cannot be combined with -AutoRun.
+
+.PARAMETER CaptureProvider
+AMD provider for -Capture: FSR4 (default) or FSR31.
+
+.PARAMETER CaptureSequence
+Capture schedule as state:seconds[:menu] phases, for example 'off:15:m1,off:20:m0,on:15:m0,off:20:m0'. Default: the module's.
+
+.PARAMETER PresentMonPath
+PresentMon executable for captures. Default: the module's (AMD Software's PresentMon-x64.exe).
+
 .PARAMETER DebugKey
 Extra edpe_debug.ini [Debug] keys as 'Key=Value', for example 'CaptureSequence=off:20,on:20,off:40' or 'PresentMonPath=D:\tools\PresentMon.exe'.
 
@@ -62,6 +77,9 @@ Off by default, because it can hide the bug it is meant to find.
 
 .EXAMPLE
 .\edpe-test.ps1 Deploy -Ref my-feature-branch -ModuleOnly      # swap in a newer module, keep the backup
+
+.EXAMPLE
+.\edpe-test.ps1 Deploy -Ref my-feature-branch -Capture -CaptureProvider FSR31
 
 .EXAMPLE
 .\edpe-test.ps1 Collect -Scene "main menu"
@@ -90,6 +108,10 @@ param(
     [int]$Stress = 600,
     [int]$Rounds = 0,
     [switch]$RunStress,
+    [switch]$Capture,
+    [ValidateSet('FSR4', 'FSR31')][string]$CaptureProvider = 'FSR4',
+    [string]$CaptureSequence = '',
+    [string]$PresentMonPath = '',
     [string[]]$DebugKey = @(),
     [switch]$NoBuild,
     [switch]$ModuleOnly,
@@ -235,7 +257,18 @@ function Invoke-Build([string]$repo, [string]$sha) {
     # 4. Proxy and module.
     Invoke-Native cmake @('-S', $wt, '-B', (Join-Path $wt 'build'), '-A', 'x64')
     Invoke-Native cmake @('--build', (Join-Path $wt 'build'), '--config', 'Release', '--target', 'EDPE_DXGI', '--parallel')
-    Invoke-Native cmake @('-S', (Join-Path $PSScriptRoot 'module'), '-B', (Join-Path $wt 'build-debug'), '-A', 'x64', "-DEDPE_TREE=$wt")
+    # A module cache made from another copy of this script (for example after the script folder moved) makes CMake
+    # refuse to configure. Drop it so the module is configured from this copy.
+    $moduleSrc = Join-Path $PSScriptRoot 'module'
+    $moduleCache = Join-Path $wt 'build-debug\CMakeCache.txt'
+    if (Test-Path $moduleCache) {
+        $cacheSrc = (Select-String -Path $moduleCache -Pattern '^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$' | Select-Object -First 1)
+        if ($cacheSrc -and ([IO.Path]::GetFullPath($cacheSrc.Matches[0].Groups[1].Value) -ne [IO.Path]::GetFullPath($moduleSrc))) {
+            "Module build cache came from $($cacheSrc.Matches[0].Groups[1].Value); reconfiguring from $moduleSrc"
+            Remove-Item (Join-Path $wt 'build-debug') -Recurse -Force
+        }
+    }
+    Invoke-Native cmake @('-S', $moduleSrc, '-B', (Join-Path $wt 'build-debug'), '-A', 'x64', "-DEDPE_TREE=$wt")
     Invoke-Native cmake @('--build', (Join-Path $wt 'build-debug'), '--config', 'Release', '--parallel')
 
     # 5. Archive what Deploy needs, so a build can be redeployed without rebuilding.
@@ -318,6 +351,12 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
         "StartDelay=$StartDelay", "WarmFrames=$Warm", "HoldFrames=$Hold", "RunStress=$(if ($RunStress) { 1 } else { 0 })",
         "StressFrames=$Stress", "Build=$build")
     if ($Rounds -gt 0) { $debugIni += "Rounds=$Rounds" }
+    if ($Capture) {
+        $debugIni += "AutoCapture=1"
+        $debugIni += "CaptureProvider=$(if ($CaptureProvider -eq 'FSR31') { 31 } else { 4 })"
+    }
+    if ($CaptureSequence) { $debugIni += "CaptureSequence=$CaptureSequence" }
+    if ($PresentMonPath) { $debugIni += "PresentMonPath=$PresentMonPath" }
     $debugIni += $DebugKey
     Set-Content (Join-Path $game 'edpe_debug.ini') $debugIni -Encoding ascii
 
@@ -327,6 +366,41 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
 }
 
 # ---------------------------------------------------------------- collect
+
+# Machine state recorded beside the results, so a change in the environment can be told apart from a code change.
+# For each capture, the share of frames PresentMon never displayed in the first (frame generation off) phase is a
+# health check: a healthy windowed session displays nearly every frame there, a degraded window state does not.
+function Write-Environment([string]$dest, [string]$game) {
+    $lines = @("collected: $(Get-Date -Format s)")
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem
+        $lines += "windows: $($os.Caption) $($os.Version)"
+        foreach ($gpu in Get-CimInstance Win32_VideoController) {
+            $lines += "gpu: $($gpu.Name) driver=$($gpu.DriverVersion) refresh=$($gpu.CurrentRefreshRate)Hz mode=$($gpu.CurrentHorizontalResolution)x$($gpu.CurrentVerticalResolution)"
+        }
+    } catch { $lines += "system query failed: $($_.Exception.Message)" }
+    $overlayNames = 'RTSS', 'MSIAfterburner', 'Discord', 'obs64', 'GameBar', 'gameoverlayui', 'NVIDIA Share', 'RadeonSoftware', 'AMDRSServ'
+    $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $overlayNames -contains $_.ProcessName } |
+        Select-Object -ExpandProperty ProcessName -Unique)
+    $lines += "overlay processes: $(if ($running) { $running -join ', ' } else { 'none found' })"
+    $reshade = @('dxgi.log', 'ReShade.ini', 'reshade-shaders') | Where-Object { Test-Path (Join-Path $game $_) }
+    $lines += "reshade files in game folder: $(if ($reshade) { $reshade -join ', ' } else { 'none' })"
+
+    foreach ($cap in Get-ChildItem $dest -Directory -Filter 'edpe-capture-*') {
+        $events = Join-Path $cap.FullName 'events.csv'
+        $pm = Join-Path $cap.FullName 'presentmon.csv'
+        if (-not ((Test-Path $events) -and (Test-Path $pm))) { continue }
+        $starts = @(Import-Csv $events | Where-Object { $_.event -eq 'phase_start' } | ForEach-Object { [double]$_.qpc_ms })
+        if ($starts.Count -lt 2) { continue }
+        $rows = @(Import-Csv $pm | Where-Object { $t = [double]$_.CPUStartQPCTime; $t -ge $starts[0] -and $t -lt $starts[1] })
+        if ($rows.Count -eq 0) { continue }
+        $never = 100.0 * @($rows | Where-Object { $_.DisplayedTime -eq 'NA' }).Count / $rows.Count
+        $flag = if ($never -gt 5) { 'DEGRADED (over 5%)' } else { 'ok' }
+        $lines += ("capture {0}: first phase never displayed {1:0.0}% of {2} frames, {3}" -f $cap.Name, $never, $rows.Count, $flag)
+    }
+    Set-Content (Join-Path $dest 'environment.txt') $lines -Encoding ascii
+    $lines | Where-Object { $_ -like 'capture *' -or $_ -like 'overlay*' } | ForEach-Object { $_ }
+}
 
 function Invoke-Collect([string]$game) {
     Assert-GameDir $game
@@ -351,6 +425,7 @@ function Invoke-Collect([string]$game) {
     }
     Add-Content $indexPath ($new | ForEach-Object { $_.Name })
     "Collected $($new.Count) item(s) into $dest"
+    Write-Environment $dest $game
 
     # One row per option from each self-test JSON: frame time is present to present inside the process.
     $rows = @()
@@ -415,7 +490,8 @@ function Show-Status([string]$repo, [string]$game) {
 # ---------------------------------------------------------------- main
 
 $repoPath = Resolve-RepoDir
-$work = if ($WorkDir) { $WorkDir } else { Join-Path $env:LOCALAPPDATA 'edpe-test' }
+$work = if ($WorkDir) { $WorkDir } elseif ($env:EDPE_TEST_DIR) { $env:EDPE_TEST_DIR } else { Join-Path $env:LOCALAPPDATA 'edpe-test' }
+if ($Capture -and $AutoRun) { throw '-Capture and -AutoRun both start at StartDelay; pick one.' }
 $gamePath = Find-GameDir
 
 switch ($Command) {
