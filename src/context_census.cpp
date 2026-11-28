@@ -6642,13 +6642,13 @@ void STDMETHODCALLTYPE observedDrawIndexed(ID3D11DeviceContext* context, UINT co
     UINT start, INT base) {
     edpe::cputiming::HookScope cpuHookScope(edpe::cputiming::Hook::Draw);
     const bool immediate = isObservedImmediateContext(context);
-    if (immediate) {
-        if (const auto forward = resolveOriginalDrawIndexed(context)) {
-            tryCaptureDynamicViewmodelDrawIndexed(context, count, start, base, forward);
-        }
+    // Resolved once for the common path: the original function does not change within one call.
+    const auto forward = resolveOriginalDrawIndexed(context);
+    if (immediate && forward) {
+        tryCaptureDynamicViewmodelDrawIndexed(context, count, start, base, forward);
     }
     if (!immediate || !isHudDrawInterceptWindowActive()) {
-        if (const auto forward = resolveOriginalDrawIndexed(context)) {
+        if (forward) {
             DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
             { edpe::cputiming::ForwardScope cpuFwd; forward(context, count, start, base); }
         }
@@ -6834,21 +6834,19 @@ void STDMETHODCALLTYPE observedDrawIndexedInstanced(ID3D11DeviceContext* context
     UINT index_count, UINT instance_count, UINT start_index, INT base_vertex,
     UINT start_instance) {
     edpe::cputiming::HookScope cpuHookScope(edpe::cputiming::Hook::Draw);
-    if (const auto forward = resolveOriginalDrawIndexedInstanced(context)) {
-        if (edpe::LoadingMeshReplacer::instance().tryReplaceDrawIndexedInstanced(
-                context, index_count, instance_count, start_index, base_vertex, start_instance, forward)) {
-            return;
-        }
+    // Resolved once for the common path: the original function does not change within one call.
+    const auto forward = resolveOriginalDrawIndexedInstanced(context);
+    if (forward && edpe::LoadingMeshReplacer::instance().tryReplaceDrawIndexedInstanced(
+            context, index_count, instance_count, start_index, base_vertex, start_instance, forward)) {
+        return;
     }
     const bool immediate = isObservedImmediateContext(context);
-    if (immediate) {
-        if (const auto forward = resolveOriginalDrawIndexedInstanced(context)) {
-            tryCaptureDynamicViewmodelDrawInstanced(context, index_count, instance_count,
-                start_index, base_vertex, start_instance, forward);
-        }
+    if (immediate && forward) {
+        tryCaptureDynamicViewmodelDrawInstanced(context, index_count, instance_count,
+            start_index, base_vertex, start_instance, forward);
     }
     if (!immediate || !isHudDrawInterceptWindowActive()) {
-        if (const auto forward = resolveOriginalDrawIndexedInstanced(context)) {
+        if (forward) {
             DeferredCb0ViewportJitterScope cb0VpScope(context, !immediate);
             { edpe::cputiming::ForwardScope cpuFwd; forward(context, index_count, instance_count, start_index, base_vertex, start_instance); }
         }
