@@ -6778,9 +6778,10 @@ static void tryCaptureDynamicViewmodelDrawInstanced(ID3D11DeviceContext* context
     UINT index_count, UINT instance_count, UINT start_index, INT base_vertex,
     UINT start_instance, DrawIndexedInstancedFn forward) {
     if (!context || !forward || g_is_evaluating_upscaler.load(std::memory_order_relaxed)) return;
-    if (s_upscale_evaluated_this_frame || instance_count != 1u || index_count < 3u || index_count > 250000u) return;
+    if (s_upscale_evaluated_this_frame) { edpe::mapcensus::count(edpe::mapcensus::DrawPath::AfterUpscale); return; }
+    if (instance_count != 1u || index_count < 3u || index_count > 250000u) { edpe::mapcensus::count(edpe::mapcensus::DrawPath::Shape); return; }
     if (!edpe::UpscalerManager::instance().isReconstructionActive() &&
-        !edpe::FgRuntime::instance().isMotionNeeded()) return;
+        !edpe::FgRuntime::instance().isMotionNeeded()) { edpe::mapcensus::count(edpe::mapcensus::DrawPath::NoReconstruction); return; }
 
     const auto cur = last_present_frame.load(std::memory_order_relaxed);
     // [Pipeline] DrawHookFastPath: once this frame's weapon-motion frame has begun, a draw without a viewmodel stencil
@@ -6789,10 +6790,12 @@ static void tryCaptureDynamicViewmodelDrawInstanced(ID3D11DeviceContext* context
     if (edpe::Config::instance().drawHookFastPath &&
         s_weapon_motion_frame.load(std::memory_order_acquire) == cur &&
         !edpe::WeaponMotionTracker::hasViewmodelStencilRef(context)) {
+        edpe::mapcensus::count(edpe::mapcensus::DrawPath::FastSkip);
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
     beginWeaponMotionFrameIfNeeded(context, cur);
+    edpe::mapcensus::count(scene_depth_source ? edpe::mapcensus::DrawPath::FullCheck : edpe::mapcensus::DrawPath::NoSceneDepth);
     if (scene_depth_source) {
         s_weapon_motion.captureDrawIndexedInstanced(
             context, scene_depth_source.Get(), index_count, instance_count,
@@ -6803,9 +6806,10 @@ static void tryCaptureDynamicViewmodelDrawInstanced(ID3D11DeviceContext* context
 static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     UINT index_count, UINT start_index, INT base_vertex, DrawIndexedFn forward) {
     if (!context || !forward || g_is_evaluating_upscaler.load(std::memory_order_relaxed)) return;
-    if (s_upscale_evaluated_this_frame || index_count < 3u || index_count > 250000u) return;
+    if (s_upscale_evaluated_this_frame) { edpe::mapcensus::count(edpe::mapcensus::DrawPath::AfterUpscale); return; }
+    if (index_count < 3u || index_count > 250000u) { edpe::mapcensus::count(edpe::mapcensus::DrawPath::Shape); return; }
     if (!edpe::UpscalerManager::instance().isReconstructionActive() &&
-        !edpe::FgRuntime::instance().isMotionNeeded()) return;
+        !edpe::FgRuntime::instance().isMotionNeeded()) { edpe::mapcensus::count(edpe::mapcensus::DrawPath::NoReconstruction); return; }
     const auto cur = last_present_frame.load(std::memory_order_relaxed);
     // [Pipeline] DrawHookFastPath: once this frame's weapon-motion frame has begun, a draw without a viewmodel stencil
     // reference cannot be captured (isOpaqueVisibleViewmodelDraw would reject it), so skip the scene lock and the full
@@ -6813,10 +6817,12 @@ static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     if (edpe::Config::instance().drawHookFastPath &&
         s_weapon_motion_frame.load(std::memory_order_acquire) == cur &&
         !edpe::WeaponMotionTracker::hasViewmodelStencilRef(context)) {
+        edpe::mapcensus::count(edpe::mapcensus::DrawPath::FastSkip);
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
     beginWeaponMotionFrameIfNeeded(context, cur);
+    edpe::mapcensus::count(scene_depth_source ? edpe::mapcensus::DrawPath::FullCheck : edpe::mapcensus::DrawPath::NoSceneDepth);
     if (scene_depth_source) {
         s_weapon_motion.captureDrawIndexed(
             context, scene_depth_source.Get(), index_count, start_index, base_vertex,
@@ -15885,6 +15891,13 @@ extern "C" BOOL WINAPI EdpeBeginDrawHooksForTest() {
     beginHudDrawProbe();
     hud_draw_probe_active.store(true, std::memory_order_relaxed);
     return hud_draw_hook_mask != 0 ? TRUE : FALSE;
+}
+
+// Test harness only: sets the texture EDPE treats as the scene depth buffer (normally found by recognising
+// Elite's depth pass), so out-of-game benchmarks reach the weapon-motion capture checks on each draw.
+extern "C" void WINAPI EdpeSetSceneDepthForTest(ID3D11Texture2D* depth) {
+    std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
+    scene_depth_source = depth;
 }
 
 extern "C" void WINAPI EdpeSetJitterTestOverride(BOOL override) {

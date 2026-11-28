@@ -62,12 +62,24 @@ enum class MapKind : uint32_t {
 
 enum class MapType : uint32_t { WriteDiscard, WriteNoOverwrite, Read, Other, Count };
 
+// Where the weapon-motion capture check on an immediate-context indexed draw returned.
+enum class DrawPath : uint32_t {
+    AfterUpscale,      // the upscaler already ran this frame (HUD/UI draws)
+    Shape,             // index/instance count outside the capture range
+    NoReconstruction,  // no upscaler or frame generation needing motion
+    FastSkip,          // [Pipeline] DrawHookFastPath: no viewmodel stencil reference
+    NoSceneDepth,      // full path, scene depth not known yet
+    FullCheck,         // full path with the capture checks (pipeline-state queries)
+    Count
+};
+
 struct State {
     std::atomic<bool> censusFrame{false};
     std::atomic<uint32_t> map[static_cast<uint32_t>(MapPath::Count)]{};
     std::atomic<uint32_t> unmap[static_cast<uint32_t>(UnmapPath::Count)]{};
     std::atomic<uint32_t> kind[static_cast<uint32_t>(MapKind::Count)]{};
     std::atomic<uint32_t> type[static_cast<uint32_t>(MapType::Count)]{};
+    std::atomic<uint32_t> draw[static_cast<uint32_t>(DrawPath::Count)]{};
     // Scene constant buffer parse in observedUnmap: count, time (QPC ticks, EDPE's own work on the cached
     // bounce copy, before the forwarded Unmap) and how often each memo level matched.
     std::atomic<uint32_t> sceneParses{0};
@@ -116,6 +128,10 @@ private:
     int64_t start_ = 0;
     bool on_;
 };
+
+inline void count(DrawPath p) {
+    if (active()) state().draw[static_cast<uint32_t>(p)].fetch_add(1, std::memory_order_relaxed);
+}
 
 inline void count(UnmapPath p) {
     if (active()) state().unmap[static_cast<uint32_t>(p)].fetch_add(1, std::memory_order_relaxed);
@@ -182,6 +198,9 @@ inline bool endFrame(bool logNow, wchar_t* out, size_t outCount) {
     const double memoProj = s.memoProj.exchange(0, std::memory_order_relaxed) / n;
     const double memoCamProj = s.memoCamProj.exchange(0, std::memory_order_relaxed) / n;
     const double memoWorld = s.memoWorld.exchange(0, std::memory_order_relaxed) / n;
+    auto dr = [&](DrawPath p) { return s.draw[static_cast<uint32_t>(p)].exchange(0, std::memory_order_relaxed) / n; };
+    const double dAfter = dr(DrawPath::AfterUpscale), dShape = dr(DrawPath::Shape), dNoRec = dr(DrawPath::NoReconstruction),
+                 dFast = dr(DrawPath::FastSkip), dNoDepth = dr(DrawPath::NoSceneDepth), dFull = dr(DrawPath::FullCheck);
     const uint32_t frames = s.frames;
     s.frames = 0;
     std::swprintf(out, outCount,
@@ -191,7 +210,8 @@ inline bool endFrame(bool logNow, wchar_t* out, size_t outCount) {
         L"auxReject %.0f full208 %.0f fullScene %.0f fullAux %.0f] "
         L"kind [cbSmall %.0f cb192_208 %.0f cbMid %.0f cb5376 %.0f cbLarge %.0f vertex %.0f index %.0f "
         L"otherBuffer %.0f texture %.0f] type [discard %.0f noOverwrite %.0f read %.0f other %.0f] "
-        L"scene [parses %.0f ns/parse %.0f memoProj %.0f memoCamProj %.0f memoWorld %.0f]",
+        L"scene [parses %.0f ns/parse %.0f memoProj %.0f memoCamProj %.0f memoWorld %.0f] "
+        L"draw [afterUpscale %.0f shape %.0f noReconstruction %.0f fastSkip %.0f noSceneDepth %.0f fullCheck %.0f]",
         frames,
         m(MapPath::NotObserved), m(MapPath::JitterOffSkip), m(MapPath::Scene), m(MapPath::DotCached),
         m(MapPath::RejectedCached), m(MapPath::MissScene), m(MapPath::MissDot), m(MapPath::MissRejected),
@@ -202,7 +222,8 @@ inline bool endFrame(bool logNow, wchar_t* out, size_t outCount) {
         k(MapKind::CbSmall), k(MapKind::Cb192_208), k(MapKind::CbMid), k(MapKind::Cb5376), k(MapKind::CbLarge),
         k(MapKind::Vertex), k(MapKind::Index), k(MapKind::OtherBuffer), k(MapKind::Texture),
         y(MapType::WriteDiscard), y(MapType::WriteNoOverwrite), y(MapType::Read), y(MapType::Other),
-        parses / n, sceneNs, memoProj, memoCamProj, memoWorld);
+        parses / n, sceneNs, memoProj, memoCamProj, memoWorld,
+        dAfter, dShape, dNoRec, dFast, dNoDepth, dFull);
     return true;
 }
 

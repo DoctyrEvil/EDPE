@@ -307,7 +307,8 @@ HRESULT STDMETHODCALLTYPE observedPresent(IDXGISwapChain* swap_chain, UINT sync_
     wchar_t cpuMsg[1024];
     const bool cpuLogged = edpe::cputiming::endFrame(cpuMsg, 1024);
     if (cpuLogged) EdpeLog(cpuMsg);
-    if (edpe::mapcensus::endFrame(cpuLogged, cpuMsg, 1024)) EdpeLog(cpuMsg);
+    wchar_t censusMsg[2048];
+    if (edpe::mapcensus::endFrame(cpuLogged, censusMsg, 2048)) EdpeLog(censusMsg);
     edpe::scenecapture::onPresent();
     return result;
 }

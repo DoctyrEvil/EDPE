@@ -13,3 +13,4 @@ EXPORTS
     EDPE_SceneDepthCandidate=EdpeSceneDepthCandidate
     EDPE_SetJitterTestOverride=EdpeSetJitterTestOverride
     EDPE_BeginDrawHooksForTest=EdpeBeginDrawHooksForTest
+    EDPE_SetSceneDepthForTest=EdpeSetSceneDepthForTest
