@@ -8361,6 +8361,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
         }
         if (mapped_ptr && mapped_byte_width == 5376) {
             SubProfScope subProf5376(SubZone::Unmap5376);
+            edpe::mapcensus::SceneScope censusSceneScope;
             scene_unmaps.fetch_add(1, std::memory_order_relaxed);
             ++s_ustat.total;
             if (draw_probe_active.load(std::memory_order_relaxed)) {
@@ -8488,6 +8489,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 (memoSameCamProj &&
                  std::memcmp(local_world140, s_cb1_memo_world140, sizeof(local_world140)) == 0 &&
                  std::memcmp(local_skybox256, s_cb1_memo_skybox256, sizeof(local_skybox256)) == 0);
+            edpe::mapcensus::countSceneMemo(memoSameProj, memoSameCamProj, memoSameWorld140);
             bool parse_ok = false;
             if (memoSameCamProj) {
                 parse_ok = s_cb1_memo_parse_ok;

@@ -68,6 +68,13 @@ struct State {
     std::atomic<uint32_t> unmap[static_cast<uint32_t>(UnmapPath::Count)]{};
     std::atomic<uint32_t> kind[static_cast<uint32_t>(MapKind::Count)]{};
     std::atomic<uint32_t> type[static_cast<uint32_t>(MapType::Count)]{};
+    // Scene constant buffer parse in observedUnmap: count, time (QPC ticks, EDPE's own work on the cached
+    // bounce copy, before the forwarded Unmap) and how often each memo level matched.
+    std::atomic<uint32_t> sceneParses{0};
+    std::atomic<int64_t> sceneTicks{0};
+    std::atomic<uint32_t> memoProj{0};
+    std::atomic<uint32_t> memoCamProj{0};
+    std::atomic<uint32_t> memoWorld{0};
     uint32_t frames = 0;  // census frames in the current window (render thread)
 };
 
@@ -81,6 +88,34 @@ inline bool active() { return state().censusFrame.load(std::memory_order_relaxed
 inline void count(MapPath p) {
     if (active()) state().map[static_cast<uint32_t>(p)].fetch_add(1, std::memory_order_relaxed);
 }
+
+inline void countSceneMemo(bool sameProj, bool sameCamProj, bool sameWorld) {
+    if (!active()) return;
+    State& s = state();
+    if (sameProj) s.memoProj.fetch_add(1, std::memory_order_relaxed);
+    if (sameCamProj) s.memoCamProj.fetch_add(1, std::memory_order_relaxed);
+    if (sameWorld) s.memoWorld.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Times the scene-buffer parse on census frames.
+class SceneScope {
+public:
+    SceneScope() : on_(active()) {
+        if (on_) start_ = cputiming::now();
+    }
+    ~SceneScope() {
+        if (!on_) return;
+        State& s = state();
+        s.sceneTicks.fetch_add(cputiming::now() - start_, std::memory_order_relaxed);
+        s.sceneParses.fetch_add(1, std::memory_order_relaxed);
+    }
+    SceneScope(const SceneScope&) = delete;
+    SceneScope& operator=(const SceneScope&) = delete;
+
+private:
+    int64_t start_ = 0;
+    bool on_;
+};
 
 inline void count(UnmapPath p) {
     if (active()) state().unmap[static_cast<uint32_t>(p)].fetch_add(1, std::memory_order_relaxed);
@@ -141,6 +176,12 @@ inline bool endFrame(bool logNow, wchar_t* out, size_t outCount) {
     auto u = [&](UnmapPath p) { return s.unmap[static_cast<uint32_t>(p)].exchange(0, std::memory_order_relaxed) / n; };
     auto k = [&](MapKind p) { return s.kind[static_cast<uint32_t>(p)].exchange(0, std::memory_order_relaxed) / n; };
     auto y = [&](MapType p) { return s.type[static_cast<uint32_t>(p)].exchange(0, std::memory_order_relaxed) / n; };
+    const uint32_t parses = s.sceneParses.exchange(0, std::memory_order_relaxed);
+    const int64_t sceneTicks = s.sceneTicks.exchange(0, std::memory_order_relaxed);
+    const double sceneNs = parses ? static_cast<double>(sceneTicks) * t.qpcToMs * 1.0e6 / parses : 0.0;
+    const double memoProj = s.memoProj.exchange(0, std::memory_order_relaxed) / n;
+    const double memoCamProj = s.memoCamProj.exchange(0, std::memory_order_relaxed) / n;
+    const double memoWorld = s.memoWorld.exchange(0, std::memory_order_relaxed) / n;
     const uint32_t frames = s.frames;
     s.frames = 0;
     std::swprintf(out, outCount,
@@ -149,7 +190,8 @@ inline bool endFrame(bool logNow, wchar_t* out, size_t outCount) {
         L"unmap [notObserved %.0f jitterOffEarly %.0f rejectedCached %.0f noMapped %.0f transposeReject %.0f "
         L"auxReject %.0f full208 %.0f fullScene %.0f fullAux %.0f] "
         L"kind [cbSmall %.0f cb192_208 %.0f cbMid %.0f cb5376 %.0f cbLarge %.0f vertex %.0f index %.0f "
-        L"otherBuffer %.0f texture %.0f] type [discard %.0f noOverwrite %.0f read %.0f other %.0f]",
+        L"otherBuffer %.0f texture %.0f] type [discard %.0f noOverwrite %.0f read %.0f other %.0f] "
+        L"scene [parses %.0f ns/parse %.0f memoProj %.0f memoCamProj %.0f memoWorld %.0f]",
         frames,
         m(MapPath::NotObserved), m(MapPath::JitterOffSkip), m(MapPath::Scene), m(MapPath::DotCached),
         m(MapPath::RejectedCached), m(MapPath::MissScene), m(MapPath::MissDot), m(MapPath::MissRejected),
@@ -159,7 +201,8 @@ inline bool endFrame(bool logNow, wchar_t* out, size_t outCount) {
         u(UnmapPath::FullScene), u(UnmapPath::FullAux),
         k(MapKind::CbSmall), k(MapKind::Cb192_208), k(MapKind::CbMid), k(MapKind::Cb5376), k(MapKind::CbLarge),
         k(MapKind::Vertex), k(MapKind::Index), k(MapKind::OtherBuffer), k(MapKind::Texture),
-        y(MapType::WriteDiscard), y(MapType::WriteNoOverwrite), y(MapType::Read), y(MapType::Other));
+        y(MapType::WriteDiscard), y(MapType::WriteNoOverwrite), y(MapType::Read), y(MapType::Other),
+        parses / n, sceneNs, memoProj, memoCamProj, memoWorld);
     return true;
 }
 
