@@ -1,7 +1,8 @@
 """Apply the EDPE debug hook to an EDPE worktree. Usage: apply_hook.py <edpe-tree> [--forensics]
 
 Copies the hook sources into src/ and makes small, anchored edits (CMakeLists.txt source list, the D3D12 bridge DRED
-calls, the ui.cpp include and frame calls, and a bounce-state summary function in context_census.cpp). Exits non-zero
+calls, the ui.cpp include and frame calls, a log line for each game ResizeBuffers call in dxgi_observer.cpp, and a
+bounce-state summary function in context_census.cpp). Exits non-zero
 if an anchor is missing or ambiguous, so a drifted tree fails loudly instead of building without the hook.
 
 --forensics adds a guard in PerfTracker that logs corrupt history indices and recovers. It is off by default because
@@ -67,6 +68,19 @@ edit("src/ui.cpp", [
      "    } // if (draw_menu)\n\n    EdpeDebugFrame(cfg.devMode, draw_menu);\n\n    ImGui::Render();\n"),
     ("    if (!show_menu && !show_perf && !show_debug_view) {\n",
      "    EdpeDebugTick(cfg.devMode);\n    if (!show_menu && !show_perf && !show_debug_view) {\n"),
+])
+# Log every ResizeBuffers call from the game, so a test can see whether a window change (for example a frame change
+# after frame generation teardown, or a switch between windowed and fullscreen) made the game resize its swap chain.
+edit("src/dxgi_observer.cpp", [
+    ("    UINT width, UINT height, DXGI_FORMAT format, UINT flags) {\n    UiOnResize(swap_chain);\n",
+     "    UINT width, UINT height, DXGI_FORMAT format, UINT flags) {\n"
+     "    {\n"
+     "        wchar_t rmsg[160]{};\n"
+     "        swprintf_s(rmsg, L\"EDPE debug: game ResizeBuffers count=%u size=%ux%u format=%d flags=0x%X\",\n"
+     "                   buffer_count, width, height, static_cast<int>(format), flags);\n"
+     "        EdpeLog(rmsg);\n"
+     "    }\n"
+     "    UiOnResize(swap_chain);\n"),
 ])
 # Bounce-state summary, written into every timeline marker by the hook (always applied: it only adds a function).
 edit("src/context_census.cpp", [
