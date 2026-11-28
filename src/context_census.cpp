@@ -64,6 +64,7 @@ constexpr size_t kUnmap = 15;
 constexpr size_t kDrawIndexedInstanced = 20;
 constexpr size_t kDrawInstanced = 21;
 constexpr size_t kOMSetRenderTargets = 33;
+constexpr size_t kOMSetDepthStencilState = 36;
 constexpr size_t kOMSetRenderTargetsAndUnorderedAccessViews = 34;
 constexpr size_t kUpdateSubresource = 48;
 constexpr size_t kExecuteCommandList = 58;
@@ -84,6 +85,7 @@ using VSSetConstantBuffersFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UI
     UINT, ID3D11Buffer* const*);
 using PSSetSamplersFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT,
     UINT, ID3D11SamplerState* const*);
+using OMSetDepthStencilStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11DepthStencilState*, UINT);
 using DrawIndexedFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
 using DrawFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
 using MapFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*,
@@ -189,6 +191,7 @@ struct HookedTableEntry {
     ExecuteCommandListFn orig_exec = nullptr;
     FinishCommandListFn orig_finish = nullptr;
     PSSetSamplersFn orig_ps_samplers = nullptr;
+    OMSetDepthStencilStateFn orig_om_ds = nullptr;  // immediate context only ([Pipeline] DepthStencilTracking)
     MapFn orig_map = nullptr;
     UnmapFn orig_unmap = nullptr;
     UpdateSubresourceFn orig_update_subresource = nullptr;
@@ -6635,6 +6638,48 @@ static inline bool shouldInspectHudOrTonemapDraw(UINT count, UINT instances) {
     return false;
 }
 
+// [Pipeline] DepthStencilTracking: the immediate context's current depth-stencil state, recorded by
+// observedOMSetDepthStencilState. Word layout: bit 63 valid, bit 62 a state is bound, bits 0-31 stencil reference.
+// The record is used only while the hooked vtable slot still holds the value it had at install, so a hook that
+// was removed, replaced or bypassed by a vtable swap (SwapDeviceContextState) falls back to the state query.
+// ClearState and ExecuteCommandList(RestoreContextState=FALSE) leave no state bound, which the fast path also
+// treats as "no viewmodel"; a stale record can then only send a draw down the full check, never skip one that
+// the query would not skip.
+static std::atomic<ID3D11DeviceContext*> s_ds_track_context{nullptr};
+static std::atomic<void**> s_ds_track_table{nullptr};
+static std::atomic<void*> s_ds_track_slot{nullptr};
+static std::atomic<uint64_t> s_ds_track_word{0};
+static std::atomic<OMSetDepthStencilStateFn> original_om_set_ds{nullptr};
+constexpr uint64_t kDsTrackValid = 1ull << 63;
+constexpr uint64_t kDsTrackBound = 1ull << 62;
+
+void STDMETHODCALLTYPE observedOMSetDepthStencilState(ID3D11DeviceContext* context,
+    ID3D11DepthStencilState* state, UINT stencilRef) {
+    if (context == s_ds_track_context.load(std::memory_order_relaxed)) {
+        s_ds_track_word.store(kDsTrackValid | (state ? kDsTrackBound : 0ull) | stencilRef,
+            std::memory_order_relaxed);
+    }
+    if (const auto forward = original_om_set_ds.load(std::memory_order_acquire)) {
+        forward(context, state, stencilRef);
+    }
+}
+
+// True when the draw may carry a viewmodel stencil reference. Uses the tracked state when it can be trusted,
+// otherwise queries the context (WeaponMotionTracker::hasViewmodelStencilRef).
+static inline bool drawMayHaveViewmodelStencilRef(ID3D11DeviceContext* context) {
+    if (edpe::Config::instance().depthStencilTracking &&
+        context == s_ds_track_context.load(std::memory_order_relaxed)) {
+        void** const table = *reinterpret_cast<void***>(context);
+        const uint64_t word = s_ds_track_word.load(std::memory_order_relaxed);
+        if ((word & kDsTrackValid) && table == s_ds_track_table.load(std::memory_order_relaxed) &&
+            table[kOMSetDepthStencilState] == s_ds_track_slot.load(std::memory_order_relaxed)) {
+            return (word & kDsTrackBound) &&
+                edpe::viewmodelStencilRefPossible(static_cast<uint32_t>(word & 0xFFFFFFFFull));
+        }
+    }
+    return edpe::WeaponMotionTracker::hasViewmodelStencilRef(context);
+}
+
 static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     UINT index_count, UINT start_index, INT base_vertex, DrawIndexedFn forward);
 
@@ -6789,7 +6834,7 @@ static void tryCaptureDynamicViewmodelDrawInstanced(ID3D11DeviceContext* context
     // pipeline-state queries. The outcome is the same as the full path.
     if (edpe::Config::instance().drawHookFastPath &&
         s_weapon_motion_frame.load(std::memory_order_acquire) == cur &&
-        !edpe::WeaponMotionTracker::hasViewmodelStencilRef(context)) {
+        !drawMayHaveViewmodelStencilRef(context)) {
         edpe::mapcensus::count(edpe::mapcensus::DrawPath::FastSkip);
         return;
     }
@@ -6816,7 +6861,7 @@ static void tryCaptureDynamicViewmodelDrawIndexed(ID3D11DeviceContext* context,
     // pipeline-state queries. The outcome is the same as the full path.
     if (edpe::Config::instance().drawHookFastPath &&
         s_weapon_motion_frame.load(std::memory_order_acquire) == cur &&
-        !edpe::WeaponMotionTracker::hasViewmodelStencilRef(context)) {
+        !drawMayHaveViewmodelStencilRef(context)) {
         edpe::mapcensus::count(edpe::mapcensus::DrawPath::FastSkip);
         return;
     }
@@ -14382,15 +14427,18 @@ bool ContextCensusSelectSwapChain(IDXGISwapChain* swap_chain, UINT flags) {
 static void logFastPathSwitchesIfChanged() {
     static int s_logged_draw = -1;
     static int s_logged_unmap = -1;
+    static int s_logged_ds = -1;
     const auto& cfg = edpe::Config::instance();
     const int draw = cfg.drawHookFastPath ? 1 : 0;
     const int unmap = cfg.unmapFastPath ? 1 : 0;
-    if (draw == s_logged_draw && unmap == s_logged_unmap) return;
+    const int ds = (cfg.depthStencilTracking && s_ds_track_context.load(std::memory_order_relaxed)) ? 1 : 0;
+    if (draw == s_logged_draw && unmap == s_logged_unmap && ds == s_logged_ds) return;
     s_logged_draw = draw;
     s_logged_unmap = unmap;
-    wchar_t msg[128]{};
-    swprintf_s(msg, L"EDPE: CPU fast paths: draw hook %ls, unmap %ls", draw ? L"on" : L"off",
-               unmap ? L"on" : L"off");
+    s_logged_ds = ds;
+    wchar_t msg[160]{};
+    swprintf_s(msg, L"EDPE: CPU fast paths: draw hook %ls, unmap %ls, depth-stencil tracking %ls",
+               draw ? L"on" : L"off", unmap ? L"on" : L"off", ds ? L"on" : L"off");
     EdpeLog(msg);
 }
 
@@ -15752,6 +15800,13 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
                     reinterpret_cast<void*>(&observedPSSetSamplers),
                     reinterpret_cast<void*>(entry.orig_ps_samplers));
             }
+            if (entry.orig_om_ds) {
+                s_ds_track_context.store(nullptr, std::memory_order_release);
+                s_ds_track_word.store(0, std::memory_order_relaxed);
+                patchSlot(entry.table, kOMSetDepthStencilState,
+                    reinterpret_cast<void*>(&observedOMSetDepthStencilState),
+                    reinterpret_cast<void*>(entry.orig_om_ds));
+            }
             if (entry.orig_map) {
                 patchSlot(entry.table, kMap,
                     reinterpret_cast<void*>(&observedMap),
@@ -16293,6 +16348,23 @@ void ContextCensusHookContext(ID3D11DeviceContext* context) {
         original_ps_set_samplers.store(entry.orig_ps_samplers, std::memory_order_release);
     } else {
         original_deferred_ps_set_samplers.store(entry.orig_ps_samplers, std::memory_order_release);
+    }
+
+    // [Pipeline] DepthStencilTracking: one immediate context only (the draw fast path runs on it).
+    if (is_immediate && edpe::Config::instance().depthStencilTracking &&
+        !s_ds_track_context.load(std::memory_order_relaxed)) {
+        void* fwdOmDs = nullptr;
+        if (vtHook->hook(context, kOMSetDepthStencilState,
+                reinterpret_cast<void*>(&observedOMSetDepthStencilState), &fwdOmDs, mode) && fwdOmDs &&
+            fwdOmDs != reinterpret_cast<void*>(&observedOMSetDepthStencilState)) {
+            entry.orig_om_ds = reinterpret_cast<OMSetDepthStencilStateFn>(fwdOmDs);
+            original_om_set_ds.store(entry.orig_om_ds, std::memory_order_release);
+            void** const liveTable = *reinterpret_cast<void***>(context);
+            s_ds_track_word.store(0, std::memory_order_relaxed);  // unknown until the next call
+            s_ds_track_table.store(liveTable, std::memory_order_relaxed);
+            s_ds_track_slot.store(liveTable[kOMSetDepthStencilState], std::memory_order_relaxed);
+            s_ds_track_context.store(context, std::memory_order_release);
+        }
     }
 
     if (is_immediate) {

@@ -191,6 +191,7 @@ public:
         mapBounceMode = parseMapBounceModeString(bounceBuf);
         drawHookFastPath = GetPrivateProfileIntW(L"Pipeline", L"DrawHookFastPath", 1, path.c_str()) != 0;
         unmapFastPath = GetPrivateProfileIntW(L"Pipeline", L"UnmapFastPath", 1, path.c_str()) != 0;
+        depthStencilTracking = GetPrivateProfileIntW(L"Pipeline", L"DepthStencilTracking", 1, path.c_str()) != 0;
 
         renderDocAnnotations = GetPrivateProfileIntW(L"RenderDoc", L"EnableAnnotations", 1, path.c_str()) != 0;
         // Allow forcing D3D11/D3D12 debug markers & object names when external tools (e.g., Linux
@@ -341,6 +342,7 @@ public:
         appendWide("MapBounceMode", mapBounceModeToString(mapBounceMode));
         appendBool("DrawHookFastPath", drawHookFastPath);
         appendBool("UnmapFastPath", unmapFastPath);
+        appendBool("DepthStencilTracking", depthStencilTracking);
 
         appendSection("RenderDoc");
         appendBool("EnableAnnotations", renderDocAnnotations);
@@ -706,6 +708,10 @@ public:
     // [Pipeline] UnmapFastPath=1: in the constant-buffer Map/Unmap path, skip atomic read-modify-write operations
     // that are known to fail (bounce slot scans, log-pending flags).
     bool unmapFastPath = true;
+    // [Pipeline] DepthStencilTracking=1: record the immediate context's depth-stencil state and stencil reference
+    // in an OMSetDepthStencilState hook, so the draw fast path reads it instead of querying it on every draw.
+    // Falls back to the query whenever the record may be stale.
+    bool depthStencilTracking = true;
 
     static int parseMapBounceModeString(const wchar_t* s) {
         if (!s || !s[0]) return 0;
