@@ -6522,19 +6522,24 @@ struct DeferredCb0ViewportJitterScope {
     bool modified = false;
 
     DeferredCb0ViewportJitterScope(ID3D11DeviceContext* context, bool skip = false) {
-        if (skip || !context || !s_cb0_deferred_vp_jitter_active.load(std::memory_order_acquire)) {
+        if (skip || !context) return;
+        if (!s_cb0_deferred_vp_jitter_active.load(std::memory_order_acquire)) {
+            edpe::mapcensus::count(edpe::mapcensus::JitterScopePath::Inactive);
             return;
         }
         if (g_is_evaluating_upscaler.load(std::memory_order_relaxed) ||
             s_upscale_evaluated_this_frame ||
             !ContextCensusIsJitterActive()) {
+            edpe::mapcensus::count(edpe::mapcensus::JitterScopePath::Gated);
             return;
         }
         if (s_cb0_deferred_vp_jitter_frame.load(std::memory_order_relaxed) !=
             last_present_frame.load(std::memory_order_relaxed)) {
+            edpe::mapcensus::count(edpe::mapcensus::JitterScopePath::Gated);
             return;
         }
         if (getFastBoundVsProjCb(context) != edpe::VsProjectionCb::Cb0Dot4To7) {
+            edpe::mapcensus::count(edpe::mapcensus::JitterScopePath::OtherProjCb);
             return;
         }
         ID3D11Resource* targetBuf = s_cb0_deferred_vp_jitter_buf.load(std::memory_order_acquire);
@@ -6548,6 +6553,7 @@ struct DeferredCb0ViewportJitterScope {
             boundCb0->Release();
         }
         if (!sameCb0) {
+            edpe::mapcensus::count(edpe::mapcensus::JitterScopePath::OtherCb0);
             return;
         }
 
@@ -6583,6 +6589,9 @@ struct DeferredCb0ViewportJitterScope {
             ctx = context;
             context->RSSetViewports(origCount, adjVps);
             modified = true;
+            edpe::mapcensus::count(edpe::mapcensus::JitterScopePath::Applied);
+        } else {
+            edpe::mapcensus::count(edpe::mapcensus::JitterScopePath::NotShifted);
         }
     }
 

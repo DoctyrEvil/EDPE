@@ -62,6 +62,17 @@ enum class MapKind : uint32_t {
 
 enum class MapType : uint32_t { WriteDiscard, WriteNoOverwrite, Read, Other, Count };
 
+// Where DeferredCb0ViewportJitterScope (run around every immediate-context draw) returned.
+enum class JitterScopePath : uint32_t {
+    Inactive,      // deferred viewport jitter not active
+    Gated,         // upscaler evaluating or evaluated, jitter off, or not this frame
+    OtherProjCb,   // bound vertex shader does not take its projection from cb0
+    OtherCb0,      // cb0 is not the jittered buffer
+    NotShifted,    // reached the viewport check, nothing to shift
+    Applied,       // viewports shifted for the draw
+    Count
+};
+
 // Where the weapon-motion capture check on an immediate-context indexed draw returned.
 enum class DrawPath : uint32_t {
     AfterUpscale,      // the upscaler already ran this frame (HUD/UI draws)
@@ -80,6 +91,7 @@ struct State {
     std::atomic<uint32_t> kind[static_cast<uint32_t>(MapKind::Count)]{};
     std::atomic<uint32_t> type[static_cast<uint32_t>(MapType::Count)]{};
     std::atomic<uint32_t> draw[static_cast<uint32_t>(DrawPath::Count)]{};
+    std::atomic<uint32_t> scope[static_cast<uint32_t>(JitterScopePath::Count)]{};
     // Scene constant buffer parse in observedUnmap: count, time (QPC ticks, EDPE's own work on the cached
     // bounce copy, before the forwarded Unmap) and how often each memo level matched.
     std::atomic<uint32_t> sceneParses{0};
@@ -128,6 +140,10 @@ private:
     int64_t start_ = 0;
     bool on_;
 };
+
+inline void count(JitterScopePath p) {
+    if (active()) state().scope[static_cast<uint32_t>(p)].fetch_add(1, std::memory_order_relaxed);
+}
 
 inline void count(DrawPath p) {
     if (active()) state().draw[static_cast<uint32_t>(p)].fetch_add(1, std::memory_order_relaxed);
@@ -201,6 +217,10 @@ inline bool endFrame(bool logNow, wchar_t* out, size_t outCount) {
     auto dr = [&](DrawPath p) { return s.draw[static_cast<uint32_t>(p)].exchange(0, std::memory_order_relaxed) / n; };
     const double dAfter = dr(DrawPath::AfterUpscale), dShape = dr(DrawPath::Shape), dNoRec = dr(DrawPath::NoReconstruction),
                  dFast = dr(DrawPath::FastSkip), dNoDepth = dr(DrawPath::NoSceneDepth), dFull = dr(DrawPath::FullCheck);
+    auto sc = [&](JitterScopePath p) { return s.scope[static_cast<uint32_t>(p)].exchange(0, std::memory_order_relaxed) / n; };
+    const double sInactive = sc(JitterScopePath::Inactive), sGated = sc(JitterScopePath::Gated),
+                 sOtherProj = sc(JitterScopePath::OtherProjCb), sOtherCb0 = sc(JitterScopePath::OtherCb0),
+                 sNotShifted = sc(JitterScopePath::NotShifted), sApplied = sc(JitterScopePath::Applied);
     const uint32_t frames = s.frames;
     s.frames = 0;
     std::swprintf(out, outCount,
@@ -211,7 +231,8 @@ inline bool endFrame(bool logNow, wchar_t* out, size_t outCount) {
         L"kind [cbSmall %.0f cb192_208 %.0f cbMid %.0f cb5376 %.0f cbLarge %.0f vertex %.0f index %.0f "
         L"otherBuffer %.0f texture %.0f] type [discard %.0f noOverwrite %.0f read %.0f other %.0f] "
         L"scene [parses %.0f ns/parse %.0f memoProj %.0f memoCamProj %.0f memoWorld %.0f] "
-        L"draw [afterUpscale %.0f shape %.0f noReconstruction %.0f fastSkip %.0f noSceneDepth %.0f fullCheck %.0f]",
+        L"draw [afterUpscale %.0f shape %.0f noReconstruction %.0f fastSkip %.0f noSceneDepth %.0f fullCheck %.0f] "
+        L"vpJitter [inactive %.0f gated %.0f otherProjCb %.0f otherCb0 %.0f notShifted %.0f applied %.0f]",
         frames,
         m(MapPath::NotObserved), m(MapPath::JitterOffSkip), m(MapPath::Scene), m(MapPath::DotCached),
         m(MapPath::RejectedCached), m(MapPath::MissScene), m(MapPath::MissDot), m(MapPath::MissRejected),
@@ -223,7 +244,8 @@ inline bool endFrame(bool logNow, wchar_t* out, size_t outCount) {
         k(MapKind::Vertex), k(MapKind::Index), k(MapKind::OtherBuffer), k(MapKind::Texture),
         y(MapType::WriteDiscard), y(MapType::WriteNoOverwrite), y(MapType::Read), y(MapType::Other),
         parses / n, sceneNs, memoProj, memoCamProj, memoWorld,
-        dAfter, dShape, dNoRec, dFast, dNoDepth, dFull);
+        dAfter, dShape, dNoRec, dFast, dNoDepth, dFull,
+        sInactive, sGated, sOtherProj, sOtherCb0, sNotShifted, sApplied);
     return true;
 }
 
