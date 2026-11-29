@@ -250,8 +250,8 @@ bool FgRuntime::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
         HWND child = reinterpret_cast<HWND>(lp);
         if (child && IsWindow(child)) {
             DestroyWindow(child);
+            requestPresentationReevaluation(hwnd);
         }
-        requestPresentationReevaluation(hwnd);
         if (outResult) *outResult = 1;
         return true;
     }
