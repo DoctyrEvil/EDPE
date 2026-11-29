@@ -103,7 +103,7 @@ std::wstring capIniWide(const wchar_t* key, const wchar_t* def) {
 struct CapWindowSearch {
     DWORD pid = 0;
     HWND best = nullptr;
-    long area = 0;
+    long long area = 0;
 };
 
 BOOL CALLBACK capEnumWindow(HWND hwnd, LPARAM lp) {
@@ -113,7 +113,8 @@ BOOL CALLBACK capEnumWindow(HWND hwnd, LPARAM lp) {
     if (pid != s->pid || !IsWindowVisible(hwnd)) return TRUE;
     RECT rc{};
     GetWindowRect(hwnd, &rc);
-    const long area = (rc.right - rc.left) * (rc.bottom - rc.top);
+    // long long: width*height of a large virtual desktop overflows 32-bit and can wrap negative, mis-picking the window.
+    const long long area = static_cast<long long>(rc.right - rc.left) * (rc.bottom - rc.top);
     if (area > s->area) { s->area = area; s->best = hwnd; }
     return TRUE;
 }
@@ -247,7 +248,10 @@ std::string capDwmText() {
     static bool tried = false;
     if (!tried) {
         tried = true;
-        if (HMODULE m = LoadLibraryW(L"dwmapi.dll")) fn = reinterpret_cast<GetTimingFn>(GetProcAddress(m, "DwmGetCompositionTimingInfo"));
+        // LOAD_LIBRARY_SEARCH_SYSTEM32: dwmapi is a system DLL. A bare name uses the standard search order, which
+        // includes the game's working directory (where this proxy is deployed) and would let a dropped dwmapi.dll win.
+        if (HMODULE m = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
+            fn = reinterpret_cast<GetTimingFn>(GetProcAddress(m, "DwmGetCompositionTimingInfo"));
     }
     if (!fn) return "";
     DWM_TIMING_INFO ti{};

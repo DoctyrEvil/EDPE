@@ -105,6 +105,33 @@ std::string narrow(const wchar_t* w) {
     return s;
 }
 
+// Escapes a string for embedding inside a JSON string literal (the report writes free-text fields such as build,
+// provider and phase name with %s; an unescaped " or \ would produce invalid JSON that breaks results_add.py).
+std::string jsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (static_cast<unsigned char>(c) < 0x20) {
+                char u[8];
+                std::snprintf(u, sizeof(u), "\\u%04x", static_cast<unsigned char>(c));
+                out += u;
+            } else {
+                out.push_back(c);
+            }
+        }
+    }
+    return out;
+}
+
 std::string timestamp() {
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -399,8 +426,8 @@ void writeReport() {
     }
     {
         std::ofstream j(base + stem + L".json");
-        j << "{\n  \"started\": \"" << g_run.started << "\",\n";
-        j << "  \"build\": \"" << g_cfg.build << "\",\n";
+        j << "{\n  \"started\": \"" << jsonEscape(g_run.started) << "\",\n";
+        j << "  \"build\": \"" << jsonEscape(g_cfg.build) << "\",\n";
         char m[200];
         std::snprintf(m, sizeof(m),
                       "  \"mode\": %d, \"modeName\": \"%s\", \"sharpness\": %.2f,\n  \"renderWidth\": %d, \"renderHeight\": %d, "
@@ -417,7 +444,7 @@ void writeReport() {
             std::snprintf(b, sizeof(b),
                           "    {\"option\": \"%s\", \"blocks\": %d, \"meanMedianMs\": %.3f, \"minMedianMs\": %.3f, "
                           "\"maxMedianMs\": %.3f, \"meanP99Ms\": %.3f, \"meanGpuMs\": %.3f}%s\n",
-                          optionName(s.id), s.blocks, s.meanMedian, s.minMedian, s.maxMedian, s.meanP99, s.meanGpu,
+                          jsonEscape(optionName(s.id)).c_str(), s.blocks, s.meanMedian, s.minMedian, s.maxMedian, s.meanP99, s.meanGpu,
                           i + 1 < summary.size() ? "," : "");
             j << b;
         }
@@ -428,7 +455,7 @@ void writeReport() {
             std::snprintf(b, sizeof(b),
                           "    {\"name\": \"%s\", \"outcome\": \"%s\", \"frames\": %d, \"medianMs\": %.3f, \"p99Ms\": %.3f, "
                           "\"maxMs\": %.3f, \"gpuMedianMs\": %.3f, \"switches\": %d}%s\n",
-                          p.name.c_str(), outcomeName(p.outcome), p.samples, p.medianMs, p.p99Ms, p.maxMs, p.gpuMedianMs,
+                          jsonEscape(p.name).c_str(), outcomeName(p.outcome), p.samples, p.medianMs, p.p99Ms, p.maxMs, p.gpuMedianMs,
                           p.switches, i + 1 < g_run.phases.size() ? "," : "");
             j << b;
         }
