@@ -352,6 +352,10 @@ void FgRuntime::destroyOverlayWindow() {
             SendMessageTimeoutW(parent, kWmEdpeFgDestroyChild, 0,
                                 reinterpret_cast<LPARAM>(child),
                                 SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
+        } else {
+            // Cross-thread destroy needs a live parent to send the message to. With no parent window there is no
+            // window to re-evaluate, so the helper only logs the skip and does nothing else.
+            requestPresentationReevaluation(parent);
         }
     }
 }
