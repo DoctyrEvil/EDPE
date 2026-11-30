@@ -444,6 +444,23 @@ function Invoke-Collect([string]$game) {
         $rows | Export-Csv (Join-Path $dest 'summary.csv') -NoTypeInformation -Encoding ascii
         $rows | Format-Table option, blocks, median_ms, p99_ms, spread_ms, gpu_timer_ms -AutoSize | Out-String | Write-Host
     }
+
+    # Present-mode timeline: per-phase present path, unshown share and the flip<->copy transition
+    # that marks FG-teardown judder. Written to environment.txt so a capture is self-diagnosing for
+    # the present-mode regression without opening PresentMon. Needs python; skipped silently otherwise.
+    $timeline = Join-Path $PSScriptRoot 'present_mode_timeline.py'
+    if ((Test-Path $timeline) -and (Get-Command python -ErrorAction SilentlyContinue)) {
+        foreach ($cap in Get-ChildItem $dest -Filter 'edpe-capture-*' -Directory) {
+            "--- present-mode timeline: $($cap.Name)"
+            $tl = & python -I $timeline $cap.FullName 2>&1
+            $tl | Write-Host
+            $envFile = Join-Path $dest 'environment.txt'
+            Add-Content $envFile ''
+            Add-Content $envFile "present-mode timeline: $($cap.Name)"
+            $tl | ForEach-Object { Add-Content $envFile $_ }
+        }
+    }
+
     foreach ($t in Get-ChildItem $dest -Filter 'edpe-selftest-*.txt' -File) { "--- $($t.Name)"; Get-Content $t.FullName | Select-Object -First 40 }
 }
 
