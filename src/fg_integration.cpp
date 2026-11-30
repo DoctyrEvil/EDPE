@@ -549,6 +549,20 @@ void FgRuntime::onSwapChainRelease(IUnknown* object) {
     }
 }
 
+void FgRuntime::testDrivePresent(IDXGISwapChain* gameSwapChain, bool enable) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!gameSwapChain) return;
+    if (!enable) {
+        shutdownLocked();
+        return;
+    }
+    // Arm the AMD FSR FG backend so the next observed Present of this swapchain runs the real
+    // ensureOverlayWindow + D3D12ProxyPresenter::initialize path (the second swapchain on the same HWND).
+    // multiplier 2, no dynamic MFG, no Reflex boost: enough to exercise the presenter lifecycle. If the
+    // FidelityFX FG DLL is absent, onPresent latches failedBackend_ and nothing presents via the proxy.
+    applyConfig(static_cast<int>(FrameGenerationBackend::AmdFsrFg), 2, false, 0.0f, false);
+}
+
 void FgRuntime::ensureCapabilitiesProbed(ID3D11Device* d3d11Device) {
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);

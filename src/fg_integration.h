@@ -90,6 +90,12 @@ public:
     // Called from observedRelease when a DXGI swapchain is destroyed.
     void onSwapChainRelease(IUnknown* object);
 
+    // Test-only driver for the game-free hookbench rig. When enable is true, arms FG for the supplied
+    // swapchain (applyConfig to AMD FSR FG) so the next observed Present runs the real presenter init on
+    // that HWND. When false, runs the real teardown (shutdown). Reproduces the FG window/swapchain
+    // lifecycle and its present-mode effect without Elite; not a substitute for in-game FG image tests.
+    void testDrivePresent(IDXGISwapChain* gameSwapChain, bool enable);
+
     void shutdown();
 
     // Turns frame generation off (waiting for its GPU work) so it starts again on the next frame. Called before an

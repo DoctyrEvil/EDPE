@@ -443,4 +443,18 @@ extern "C" unsigned long long WINAPI EdpeObservedPresentCount() {
     return present_count.load(std::memory_order_relaxed);
 }
 
+// Test hook for the game-free FG-teardown present-mode rig (hookbench --fg-present). Drives the real
+// FgRuntime against a caller-supplied D3D11 swapchain so hookbench can exercise the actual D3D12 proxy
+// presenter lifecycle (overlay child window + second swapchain on the same HWND) and its teardown, without
+// launching Elite. enable != 0 arms FG on the next observed Present of that swapchain; enable == 0 runs the
+// real teardown path (shutdown + requestPresentationReevaluation). This reproduces the window/swapchain
+// contention that makes DWM drop Independent Flip; it does not run FidelityFX's own generated frames, so a
+// game capture stays the definitive FG-image test. The swapchain must belong to this process and outlive
+// the armed window until it is disabled or released.
+extern "C" BOOL WINAPI EdpeTestFgPresent(IDXGISwapChain* swap_chain, int enable) {
+    if (!swap_chain) return FALSE;
+    edpe::FgRuntime::instance().testDrivePresent(swap_chain, enable != 0);
+    return TRUE;
+}
+
 extern "C" BOOL WINAPI EdpeMenuVisible() { return UiMenuVisible(); }

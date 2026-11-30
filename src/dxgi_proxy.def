@@ -5,6 +5,7 @@ EXPORTS
     D3D11CreateDevice=EdpeD3D11CreateDevice
     D3D11CreateDeviceAndSwapChain=EdpeD3D11CreateDeviceAndSwapChain
     EDPE_ObservedPresentCount=EdpeObservedPresentCount
+    EDPE_TestFgPresent=EdpeTestFgPresent
     EDPE_MenuVisible=EdpeMenuVisible
     EDPE_RequestBindSequence=EdpeRequestBindSequence
     EDPE_RequestDepthSnapshot=EdpeRequestDepthSnapshot
