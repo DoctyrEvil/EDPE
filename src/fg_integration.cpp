@@ -353,9 +353,13 @@ void FgRuntime::destroyOverlayWindow() {
                                 reinterpret_cast<LPARAM>(child),
                                 SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
         } else {
-            // Cross-thread destroy needs a live parent to send the message to. With no parent window there is no
-            // window to re-evaluate, so the helper only logs the skip and does nothing else.
-            requestPresentationReevaluation(parent);
+            // Cross-thread destroy needs a live parent to send the message to. With no live parent there is
+            // nothing this thread may do: the child belongs to another thread, so DestroyWindow here is not
+            // allowed, and there is no window to re-evaluate. Record the state instead of calling the
+            // re-evaluation helper, whose own guard returns silently on exactly this predicate (the call would
+            // be inert). The child handle is released by the OS when its owning thread exits; reaping it from
+            // here would need a cross-thread DestroyWindow, which is what the message path above exists to do.
+            EdpeLog(L"EDPE FG: overlay destroyed with no live game window; nothing to re-evaluate");
         }
     }
 }
