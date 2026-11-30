@@ -7176,8 +7176,8 @@ static void logCbMapBounceEvents() {
     edpe::MapBounceTrip reason = edpe::MapBounceTrip::None;
     if (s_cb_map_bounce.consumeTripLogPending(&reason)) {
         wchar_t msg[192]{};
-        swprintf_s(msg, L"EDPE: CB map-bounce fail-safe tripped (%ls); disabled for session",
-                   edpe::mapBounceTripNameW(reason));
+        swprintf_s(msg, L"EDPE: CB map-bounce fail-safe tripped (%ls); disabled for session (trips=%u)",
+                   edpe::mapBounceTripNameW(reason), s_cb_map_bounce.tripCount());
         EdpeLog(msg);
     }
     if (s_cb_map_bounce.consumeAutoActivatedLogPending()) {
