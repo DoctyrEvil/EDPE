@@ -21,70 +21,15 @@ constexpr UINT kWmEdpeFgCreateChild = WM_APP + 0x4E1;
 constexpr UINT kWmEdpeFgResizeChild = WM_APP + 0x4E2;
 constexpr UINT kWmEdpeFgDestroyChild = WM_APP + 0x4E3;
 
-#ifdef EDPE_TEST_HOOKS
-// Test-build-only counters so a unit test can assert the re-evaluation ran exactly once per real teardown and
-// never for a guarded state. Compiled out of production builds; the test target defines the macro. The message
-// constant is file-local, so the destroy-message path is driven through FgRuntime::handleWindowMessage, which
-// tests already call. Counted after the live-window guard: a counted call means the helper reached a live window.
-unsigned g_reevaluationCalls = 0;
-HWND g_lastReevalParent = nullptr;
-const wchar_t* g_lastReevalOrigin = L"";
-#endif
-
-// After the overlay child window is destroyed, DWM can keep the game window in a state where a renderer below the
-// display rate loses a third of its frames (judder) until the window changes; minimize and restore cleared it. A
-// no-op frame change makes DWM re-evaluate the window and pacing recovers within about two seconds. Runs once per
-// overlay teardown, on the window's own thread. All guards live here so both teardown paths (same-thread destroy and
-// the destroy message) behave the same without repeating checks at the call sites. The origin names which teardown
-// path ran, so a triage log can tell the paths apart. EDPE_TEST_HOOKS (test builds only) counts every call and
-// records the parent for calls that reach a live window, so a unit test can assert exactly-once behavior per
-// teardown and that each guard ran.
-void requestPresentationReevaluation(HWND parent, const wchar_t* origin) {
-#ifdef EDPE_TEST_HOOKS
-    ++g_reevaluationCalls;
-#endif
-    if (!parent || !IsWindow(parent)) {
-        // The gone-parent case is observable here, not silent: callers pass a handle they just checked or that
-        // deliberately may be gone, and naming it in the log is what makes the state visible in a triage capture.
-        wchar_t message[192];
-        swprintf_s(message, L"EDPE FG: game window gone at re-evaluation (%ls)", origin ? origin : L"");
-        EdpeLog(message);
-        return;
-    }
-#ifdef EDPE_TEST_HOOKS
-    g_lastReevalParent = parent;
-    g_lastReevalOrigin = origin ? origin : L"";
-#endif
-    // When the game is minimized or hidden, skip: restoring a minimized window re-evaluates it and clears the
-    // judder on its own, so a frame change here would only fire WM_NCCALCSIZE or a redraw during exit.
-    // The origin names which teardown path reached this point, so the paths can be told apart in a triage log.
-    if (!IsWindowVisible(parent) || IsIconic(parent)) {
-        wchar_t message[192];
-        swprintf_s(message, L"EDPE FG: game window re-evaluation skipped (window hidden or minimized, %ls)",
-                   origin ? origin : L"");
-        EdpeLog(message);
-        return;
-    }
-    // SWP_NOOWNERZORDER keeps an owner window from moving along with this no-op frame change.
-    const BOOL moved = SetWindowPos(parent, nullptr, 0, 0, 0, 0,
-                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE |
-                                    SWP_FRAMECHANGED);
-    const DWORD moveError = moved ? ERROR_SUCCESS : GetLastError();
-    // RedrawWindow stays until the A/B test shows SWP_FRAMECHANGED alone recovers pacing; it does not reliably set
-    // GetLastError(), so it is logged as 0/1 rather than an error code that could be stale.
-    const BOOL redrawn = RedrawWindow(parent, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
-    if (moved) {
-        wchar_t message[192];
-        swprintf_s(message, L"EDPE FG: game window re-evaluated after the overlay window was destroyed (%ls)", origin);
-        EdpeLog(message);
-        return;
-    }
-    wchar_t message[192];
-    swprintf_s(message,
-        L"EDPE FG: game window re-evaluation failed (SetWindowPos error %lu, RedrawWindow %d, %ls)",
-        static_cast<unsigned long>(moveError), redrawn ? 1 : 0, origin);
-    EdpeLog(message);
-}
+// KNOWN ISSUE (RX 7900 XTX, FSR 4): toggling frame generation off can leave the game window in a state with a
+// persistent metronome judder below the display rate. Evidence (2026-11-30, same machine and scene): stock EDPE is
+// clean through a full FG cycle; our builds judder after FG off in some sessions and not others; the judder survives
+// removing the SetWindowPos/RedrawWindow re-evaluation that used to run on these teardown paths, and clears
+// sometimes via minimize, sometimes via an upscaler toggle, sometimes by itself. Submission-side metrics are
+// identical between clean and juddering sessions, so the divergence is downstream of Present, in DWM's composition
+// state. Read: a suspected race inside the FG arm/teardown lifecycle latches a bad presentation state; unproven,
+// no deterministic fix known. A candidate fix is forcing an FSR 4 reinitialization whenever FG is disabled; that
+// needs its own design and test cycle and is deliberately not shipped here. Rare path: users set FG once and play.
 
 struct CreateChildParams {
     HWND parent = nullptr;
@@ -282,21 +227,12 @@ bool FgRuntime::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
         HWND child = reinterpret_cast<HWND>(lp);
         if (child && IsWindow(child)) {
             DestroyWindow(child);
-            requestPresentationReevaluation(hwnd, L"destroy message");
         }
         if (outResult) *outResult = 1;
         return true;
     }
     return false;
 }
-
-#ifdef EDPE_TEST_HOOKS
-unsigned FgRuntime::reevaluationCallCountForTest() { return g_reevaluationCalls; }
-HWND FgRuntime::lastReevalParentForTest() { return g_lastReevalParent; }
-#else
-unsigned FgRuntime::reevaluationCallCountForTest() { return 0; }
-HWND FgRuntime::lastReevalParentForTest() { return nullptr; }
-#endif
 
 bool FgRuntime::ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t height) {
     if (!parentHwnd || !IsWindow(parentHwnd) || width == 0 || height == 0) return false;
@@ -386,7 +322,6 @@ void FgRuntime::destroyOverlayWindow() {
         const DWORD ownerTid = GetWindowThreadProcessId(child, nullptr);
         if (ownerTid == GetCurrentThreadId()) {
             DestroyWindow(child);
-            requestPresentationReevaluation(parent, L"same-thread destroy");
         } else if (parent && IsWindow(parent)) {
             DWORD_PTR res = 0;
             const BOOL sent = SendMessageTimeoutW(parent, kWmEdpeFgDestroyChild, 0,
