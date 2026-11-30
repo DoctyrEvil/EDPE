@@ -784,10 +784,10 @@ void FgRuntime::onPresent(IDXGISwapChain* gameSwapChain,
         shutdownLocked();
     }
 
-    // gameHwnd_ is a cache of scDesc.OutputWindow, set once in ensureOverlayWindow. The check above detects a
-    // changed window only while frame generation is initialized; when it is not (overlay already gone), refresh
-    // the cache here so no later path reads a handle to a window that no longer exists. This is the one
-    // invalidation point besides shutdownLocked(), which clears the cache with the cycle it ends.
+    // gameHwnd_ is a cache of scDesc.OutputWindow, set in ensureOverlayWindow and cleared with the cycle in
+    // shutdownLocked(). The check above tears down on a changed window only while frame generation is initialized;
+    // when it is not (overlay already gone), refresh the cache here so no later path reads a handle to a window
+    // that no longer exists. This is the only place the cache changes besides those two.
     if (gameHwnd_ != scDesc.OutputWindow) {
         gameHwnd_ = scDesc.OutputWindow;
     }
