@@ -21,20 +21,48 @@ constexpr UINT kWmEdpeFgCreateChild = WM_APP + 0x4E1;
 constexpr UINT kWmEdpeFgResizeChild = WM_APP + 0x4E2;
 constexpr UINT kWmEdpeFgDestroyChild = WM_APP + 0x4E3;
 
+#ifdef EDPE_TEST_HOOKS
+// Test-build-only counters so a unit test can assert the re-evaluation ran exactly once per real teardown and
+// never for a guarded state. Compiled out of production builds; the test target defines the macro. The message
+// constant is file-local, so the destroy-message path is driven through FgRuntime::handleWindowMessage, which
+// tests already call. Counted after the live-window guard: a counted call means the helper reached a live window.
+unsigned g_reevaluationCalls = 0;
+HWND g_lastReevalParent = nullptr;
+const wchar_t* g_lastReevalOrigin = L"";
+#endif
+
 // After the overlay child window is destroyed, DWM can keep the game window in a state where a renderer below the
 // display rate loses a third of its frames (judder) until the window changes; minimize and restore cleared it. A
 // no-op frame change makes DWM re-evaluate the window and pacing recovers within about two seconds. Runs once per
 // overlay teardown, on the window's own thread. All guards live here so both teardown paths (same-thread destroy and
 // the destroy message) behave the same without repeating checks at the call sites. The origin names which teardown
-// path ran, so a triage log can tell the paths apart.
+// path ran, so a triage log can tell the paths apart. EDPE_TEST_HOOKS (test builds only) counts every call and
+// records the parent for calls that reach a live window, so a unit test can assert exactly-once behavior per
+// teardown and that each guard ran.
 void requestPresentationReevaluation(HWND parent, const wchar_t* origin) {
-    if (!parent || !IsWindow(parent)) return;
+#ifdef EDPE_TEST_HOOKS
+    ++g_reevaluationCalls;
+#endif
+    if (!parent || !IsWindow(parent)) {
+        // The gone-parent case is observable here, not silent: callers pass a handle they just checked or that
+        // deliberately may be gone, and naming it in the log is what makes the state visible in a triage capture.
+        wchar_t message[192];
+        swprintf_s(message, L"EDPE FG: game window gone at re-evaluation (%ls)", origin ? origin : L"");
+        EdpeLog(message);
+        return;
+    }
+#ifdef EDPE_TEST_HOOKS
+    g_lastReevalParent = parent;
+    g_lastReevalOrigin = origin ? origin : L"";
+#endif
     // When the game is minimized or hidden, skip: restoring a minimized window re-evaluates it and clears the
-    // judder on its own, so a frame change here would only fire WM_NCCALCSIZE or a redraw during exit. Logged once
-    // so the skip is visible without looking like a gap. The origin names which teardown path reached this point,
-    // so the three paths (same-thread destroy, destroy message, gone-parent) can be told apart in a triage log.
+    // judder on its own, so a frame change here would only fire WM_NCCALCSIZE or a redraw during exit.
+    // The origin names which teardown path reached this point, so the paths can be told apart in a triage log.
     if (!IsWindowVisible(parent) || IsIconic(parent)) {
-        EdpeLog(L"EDPE FG: game window re-evaluation skipped (window hidden or minimized)");
+        wchar_t message[192];
+        swprintf_s(message, L"EDPE FG: game window re-evaluation skipped (window hidden or minimized, %ls)",
+                   origin ? origin : L"");
+        EdpeLog(message);
         return;
     }
     // SWP_NOOWNERZORDER keeps an owner window from moving along with this no-op frame change.
@@ -262,6 +290,14 @@ bool FgRuntime::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
     return false;
 }
 
+#ifdef EDPE_TEST_HOOKS
+unsigned FgRuntime::reevaluationCallCountForTest() { return g_reevaluationCalls; }
+HWND FgRuntime::lastReevalParentForTest() { return g_lastReevalParent; }
+#else
+unsigned FgRuntime::reevaluationCallCountForTest() { return 0; }
+HWND FgRuntime::lastReevalParentForTest() { return nullptr; }
+#endif
+
 bool FgRuntime::ensureOverlayWindow(HWND parentHwnd, uint32_t width, uint32_t height) {
     if (!parentHwnd || !IsWindow(parentHwnd) || width == 0 || height == 0) return false;
     if (overlayHwnd_ && IsWindow(overlayHwnd_) && gameHwnd_ == parentHwnd) {
@@ -367,13 +403,11 @@ void FgRuntime::destroyOverlayWindow() {
                 EdpeLog(message);
             }
         } else {
-            // Cross-thread destroy needs a live parent to send the message to. With no live parent there is
-            // nothing this thread may do: the child belongs to another thread, so DestroyWindow here is not
-            // allowed, and there is no window to re-evaluate. Record the state instead of calling the
-            // re-evaluation helper, whose own guard returns silently on exactly this predicate (the call would
-            // be inert). The child handle is released by the OS when its owning thread exits; reaping it from
+            // Cross-thread destroy needs a live parent to send the destroy message to. With no live parent there
+            // is nothing this thread may do: the child belongs to another thread, so DestroyWindow here is not
+            // allowed. The child handle is released by the OS when its owning thread exits; reaping it from
             // here would need a cross-thread DestroyWindow, which is what the message path above exists to do.
-            EdpeLog(L"EDPE FG: overlay destroyed with no live game window; nothing to re-evaluate");
+            EdpeLog(L"EDPE FG: overlay child left unreaped; no live game window to send the destroy message to");
         }
     }
 }

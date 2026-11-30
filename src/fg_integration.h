@@ -109,6 +109,14 @@ public:
 
     // Custom window message dispatcher invoked from edpeWndProc on gameHwnd's UI thread
     // so the WS_CHILD overlay HWND is created/resized/destroyed on the owning thread.
+    // Runs the overlay teardown path (destroy message handling) for tests: EDPE_TEST_HOOKS builds only. Returns
+    // the re-evaluation helper's call count, so a test can assert exactly-once behavior per teardown. In
+    // production builds the counters are not compiled in and this always returns 0.
+    static unsigned reevaluationCallCountForTest();
+
+    // The game window the last counted re-evaluation targeted (test builds; empty in production).
+    static HWND lastReevalParentForTest();
+
     static bool handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT* outResult);
 
 private:

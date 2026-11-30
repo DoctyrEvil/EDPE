@@ -484,7 +484,9 @@ add_executable(fg_integration_test
     src/renderdoc_support.cpp
     src/log.cpp)
 target_compile_features(fg_integration_test PRIVATE cxx_std_20)
-target_compile_definitions(fg_integration_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+# EDPE_TEST_HOOKS: compile in the re-evaluation counters the teardown tests assert on. Production builds of
+# fg_integration.cpp do not define it, so the counters and accessors compile out there.
+target_compile_definitions(fg_integration_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX EDPE_TEST_HOOKS=1)
 target_include_directories(fg_integration_test PRIVATE src)
 target_link_libraries(fg_integration_test PRIVATE d3d11 dxgi d3dcompiler)
 if(EDPE_HAVE_FFX_FG)

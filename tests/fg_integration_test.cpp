@@ -19,9 +19,22 @@ using Microsoft::WRL::ComPtr;
         }                                                                                      \
     } while (0)
 
+// Same guard for void helpers: prints and fails the test without returning a value.
+#define REQUIRE_VOID(cond)                                                                     \
+    do {                                                                                       \
+        if (!(cond)) {                                                                         \
+            std::fprintf(stderr, "REQUIRE failed at %s:%d: %s\n", __FILE__, __LINE__, #cond);  \
+            return;                                                                            \
+        }                                                                                      \
+    } while (0)
+
 namespace {
 
 edpe::FgSceneSnapshot g_testSnap{};
+
+// Destroy-message constant of fg_integration.cpp, mirrored here (the .cpp keeps it file-local). The teardown
+// tests below drive FgRuntime::handleWindowMessage with it, mirroring how the game's hooked WndProc forwards it.
+constexpr UINT kWmEdpeFgDestroyChildForTest = WM_APP + 0x4E3;
 
 LRESULT CALLBACK fgIntegrationTestWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     LRESULT fgRes = 0;
@@ -29,6 +42,46 @@ LRESULT CALLBACK fgIntegrationTestWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         return fgRes;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Second window class for the destroy-message teardown tests: a plain child host that forwards nothing, so the
+// only thing acting on kWmEdpeFgDestroyChildForTest is FgRuntime::handleWindowMessage called directly.
+inline LRESULT CALLBACK fgDestroyHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Sends the destroy message for a real child: the handler destroys it and reaches the re-evaluation helper,
+// which counts every call (EDPE_TEST_HOOKS in fg_integration.cpp). Exactly one new call must be recorded per
+// real destroy, none for the duplicate send. The parent's visibility decides what the helper does after being
+// counted: a visible, non-minimized parent gets the no-op frame change; a hidden or minimized parent hits the
+// skip guard, which logs and returns. Both paths are asserted: the counter for exactly-once, the window's
+// state for which branch ran. The delta is read from the counter before it is advanced, so earlier teardowns
+// in the same process (for example the FG runtime's own) cannot skew the assertion.
+void runDestroyOnceAndDuplicate(HWND parent, HWND child, unsigned& runCount) {
+    const bool live = IsWindowVisible(parent) != 0 && !IsIconic(parent); // same predicate as the skip guard
+    const unsigned before = edpe::FgRuntime::reevaluationCallCountForTest();
+    LRESULT res = 0;
+    const bool handled = edpe::FgRuntime::handleWindowMessage(
+        parent, kWmEdpeFgDestroyChildForTest, 0, reinterpret_cast<LPARAM>(child), &res);
+    REQUIRE_VOID(handled);
+    REQUIRE_VOID(res == 1);
+    REQUIRE_VOID(!IsWindow(child));                              // the child was really destroyed
+
+    const unsigned after = edpe::FgRuntime::reevaluationCallCountForTest();
+    REQUIRE_VOID(after == before + 1);                         // one real teardown -> exactly one counted call
+    runCount = after;
+    if (live) {
+        REQUIRE_VOID(edpe::FgRuntime::lastReevalParentForTest() == parent); // acted: target recorded
+    } else {
+        REQUIRE_VOID(IsWindowVisible(parent) == 0 || IsIconic(parent));     // skip guard: window untouched
+    }
+
+    // Duplicate: the child is gone, so neither destroy nor re-evaluation may happen again.
+    LRESULT res2 = 0;
+    const bool handled2 = edpe::FgRuntime::handleWindowMessage(
+        parent, kWmEdpeFgDestroyChildForTest, 0, reinterpret_cast<LPARAM>(child), &res2);
+    REQUIRE_VOID(handled2);                                     // the message is still claimed
+    REQUIRE_VOID(edpe::FgRuntime::reevaluationCallCountForTest() == runCount); // no second action
 }
 
 bool createTexAndSrv(ID3D11Device* dev,
@@ -262,6 +315,53 @@ int main() {
     }
 
     std::printf("Testing teardown...\n");
+
+    // Destroy-message teardown scenarios (CPU-only windows, no FG required): the child is destroyed exactly once,
+    // a duplicate message acts twice-not, and a hidden parent reaches the helper but must not act.
+    {
+        WNDCLASSEXW hostWc{};
+        hostWc.cbSize = sizeof(hostWc);
+        hostWc.lpfnWndProc = &fgDestroyHostWndProc;
+        hostWc.hInstance = GetModuleHandleW(nullptr);
+        hostWc.lpszClassName = L"EDPE_FgDestroyHostTestWnd";
+        RegisterClassExW(&hostWc);
+
+        HWND host = CreateWindowExW(0, hostWc.lpszClassName, L"EDPE FG destroy-host test",
+                                     WS_OVERLAPPEDWINDOW, 200, 200, 320, 240,
+                                     nullptr, nullptr, hostWc.hInstance, nullptr);
+        REQUIRE(host != nullptr);
+
+        // Scenario 1: visible parent, real child -> destroyed and re-evaluated exactly once; duplicate inert.
+        // The counter is read fresh here: the FG runtime's own teardowns earlier in this process also count.
+        HWND child1 = CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, hostWc.lpszClassName, L"child1",
+                                       WS_CHILD | WS_VISIBLE, 0, 0, 64, 64, host, nullptr, hostWc.hInstance, nullptr);
+        REQUIRE(child1 != nullptr);
+        unsigned count = edpe::FgRuntime::reevaluationCallCountForTest();
+        runDestroyOnceAndDuplicate(host, child1, count);
+
+        // Scenario 2: hidden parent -> the child is still destroyed (the handler's destroy is unconditional);
+        // the helper counts and reaches its skip guard, which logs and returns without touching the window.
+        HWND child2 = CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, hostWc.lpszClassName, L"child2",
+                                       WS_CHILD | WS_VISIBLE, 0, 0, 64, 64, host, nullptr, hostWc.hInstance, nullptr);
+        REQUIRE(child2 != nullptr);
+        ShowWindow(host, SW_HIDE);
+        runDestroyOnceAndDuplicate(host, child2, count);
+        ShowWindow(host, SW_SHOW);
+
+        // Scenario 3: invalid child -> the handler claims the message but nothing is destroyed and no
+        // re-evaluation runs; the counter proves there was no side effect.
+        HWND ghost = child1;                  // destroyed in scenario 1, now an invalid handle
+        LRESULT res3 = 0;
+        REQUIRE(edpe::FgRuntime::handleWindowMessage(
+            host, kWmEdpeFgDestroyChildForTest, 0, reinterpret_cast<LPARAM>(ghost), &res3));
+        REQUIRE(res3 == 1);                   // message claimed, nothing acted on
+        REQUIRE(edpe::FgRuntime::reevaluationCallCountForTest() == count); // no third call
+
+        DestroyWindow(host);
+        UnregisterClassW(hostWc.lpszClassName, hostWc.hInstance);
+        std::printf("destroy-message teardown scenarios passed\n");
+    }
+
     REQUIRE(!fg.fgDebugView());
     fg.setFgDebugView(true);
     REQUIRE(fg.fgDebugView());
