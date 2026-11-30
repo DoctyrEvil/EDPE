@@ -349,9 +349,19 @@ void FgRuntime::destroyOverlayWindow() {
             requestPresentationReevaluation(parent);
         } else if (parent && IsWindow(parent)) {
             DWORD_PTR res = 0;
-            SendMessageTimeoutW(parent, kWmEdpeFgDestroyChild, 0,
-                                reinterpret_cast<LPARAM>(child),
-                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
+            const BOOL sent = SendMessageTimeoutW(parent, kWmEdpeFgDestroyChild, 0,
+                                                reinterpret_cast<LPARAM>(child),
+                                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res);
+            if (!sent) {
+                // One send, one bound (500 ms), one log; no retry. The parent passed IsWindow just above, so a
+                // failure here is either a hang (SMTO_ABORTIFHUNG) or a race where the window died in between
+                // (ERROR_INVALID_WINDOW_HANDLE, 1400). Either way the child stays until its owning thread exits.
+                const DWORD err = GetLastError();
+                wchar_t message[192];
+                swprintf_s(message, L"EDPE FG: destroy-child send failed (error %lu); child stays until its thread exits",
+                         static_cast<unsigned long>(err));
+                EdpeLog(message);
+            }
         } else {
             // Cross-thread destroy needs a live parent to send the message to. With no live parent there is
             // nothing this thread may do: the child belongs to another thread, so DestroyWindow here is not
