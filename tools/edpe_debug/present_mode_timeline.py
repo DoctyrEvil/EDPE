@@ -26,7 +26,9 @@ FLIP = "flip"
 
 def classify(mode):
     m = (mode or "").lower()
-    if "independent flip" in m:
+    # Any hardware/direct flip path counts as the healthy low-latency path: "Hardware: Independent
+    # Flip" (PresentMon 2.x) and "Hardware Composed: Independent Flip" are both direct scanout.
+    if "independent flip" in m or ("flip" in m and "composed: flip" not in m):
         return FLIP
     return "copy"
 
