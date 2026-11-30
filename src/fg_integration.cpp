@@ -25,12 +25,14 @@ constexpr UINT kWmEdpeFgDestroyChild = WM_APP + 0x4E3;
 // display rate loses a third of its frames (judder) until the window changes; minimize and restore cleared it. A
 // no-op frame change makes DWM re-evaluate the window and pacing recovers within about two seconds. Runs once per
 // overlay teardown, on the window's own thread. All guards live here so both teardown paths (same-thread destroy and
-// the destroy message) behave the same without repeating checks at the call sites.
-void requestPresentationReevaluation(HWND parent) {
+// the destroy message) behave the same without repeating checks at the call sites. The origin names which teardown
+// path ran, so a triage log can tell the paths apart.
+void requestPresentationReevaluation(HWND parent, const wchar_t* origin) {
     if (!parent || !IsWindow(parent)) return;
     // When the game is minimized or hidden, skip: restoring a minimized window re-evaluates it and clears the
     // judder on its own, so a frame change here would only fire WM_NCCALCSIZE or a redraw during exit. Logged once
-    // so the skip is visible without looking like a gap.
+    // so the skip is visible without looking like a gap. The origin names which teardown path reached this point,
+    // so the three paths (same-thread destroy, destroy message, gone-parent) can be told apart in a triage log.
     if (!IsWindowVisible(parent) || IsIconic(parent)) {
         EdpeLog(L"EDPE FG: game window re-evaluation skipped (window hidden or minimized)");
         return;
@@ -44,13 +46,15 @@ void requestPresentationReevaluation(HWND parent) {
     // GetLastError(), so it is logged as 0/1 rather than an error code that could be stale.
     const BOOL redrawn = RedrawWindow(parent, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
     if (moved) {
-        EdpeLog(L"EDPE FG: game window re-evaluated after the overlay window was destroyed");
+        wchar_t message[192];
+        swprintf_s(message, L"EDPE FG: game window re-evaluated after the overlay window was destroyed (%ls)", origin);
+        EdpeLog(message);
         return;
     }
     wchar_t message[192];
     swprintf_s(message,
-        L"EDPE FG: game window re-evaluation failed (SetWindowPos error %lu, RedrawWindow %d)",
-        static_cast<unsigned long>(moveError), redrawn ? 1 : 0);
+        L"EDPE FG: game window re-evaluation failed (SetWindowPos error %lu, RedrawWindow %d, %ls)",
+        static_cast<unsigned long>(moveError), redrawn ? 1 : 0, origin);
     EdpeLog(message);
 }
 
@@ -250,7 +254,7 @@ bool FgRuntime::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
         HWND child = reinterpret_cast<HWND>(lp);
         if (child && IsWindow(child)) {
             DestroyWindow(child);
-            requestPresentationReevaluation(hwnd);
+            requestPresentationReevaluation(hwnd, L"destroy message");
         }
         if (outResult) *outResult = 1;
         return true;
@@ -346,7 +350,7 @@ void FgRuntime::destroyOverlayWindow() {
         const DWORD ownerTid = GetWindowThreadProcessId(child, nullptr);
         if (ownerTid == GetCurrentThreadId()) {
             DestroyWindow(child);
-            requestPresentationReevaluation(parent);
+            requestPresentationReevaluation(parent, L"same-thread destroy");
         } else if (parent && IsWindow(parent)) {
             DWORD_PTR res = 0;
             const BOOL sent = SendMessageTimeoutW(parent, kWmEdpeFgDestroyChild, 0,
