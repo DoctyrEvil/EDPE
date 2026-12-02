@@ -46,8 +46,16 @@ def edit(rel, pairs):
 edit("CMakeLists.txt", [("    src/version.cpp\n", "    src/version.cpp\n    src/debug_hook.cpp\n    src/debug_dred.cpp\n")])
 # debug_hook.cpp compiles into EDPE_CORE and includes imgui.h. EDPE_IMGUI declares its
 # include dirs PUBLIC but is defined below EDPE_CORE, so add an explicit forward link.
-edit("CMakeLists.txt", [("target_link_libraries(EDPE_CORE PUBLIC d3dcompiler dbghelp)\n",
-                         "target_link_libraries(EDPE_CORE PUBLIC d3dcompiler dbghelp EDPE_IMGUI)\n")])
+# Idempotent: rehearsal@e04f0f7 already carries the linked line; master does not. edit()
+# requires exactly one occurrence, so only run it when the plain line is present; if the
+# linked line is already there, nothing to do. Fail loudly when neither form exists.
+_plain = "target_link_libraries(EDPE_CORE PUBLIC d3dcompiler dbghelp)\n"
+_linked = "target_link_libraries(EDPE_CORE PUBLIC d3dcompiler dbghelp EDPE_IMGUI)\n"
+_cml_text = (_cml := tree / "CMakeLists.txt").read_text(encoding="utf-8")
+if _plain in _cml_text:
+    edit("CMakeLists.txt", [(_plain, _linked)])
+elif _linked not in _cml_text:
+    sys.exit("anchor count 0 (need 1) in CMakeLists.txt: %r" % (_plain[:70],))
 # DRED (Device Removed Extended Data) for the bridge's D3D12 devices: forced on before each device is created, devices
 # registered after creation, polled once per frame from EdpeDebugTick. The calls are inline no-ops until debug_dred.cpp
 # is linked, so test targets that compile d3d12_bridge.cpp are unaffected.
