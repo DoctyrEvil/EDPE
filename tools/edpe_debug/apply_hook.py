@@ -44,6 +44,10 @@ def edit(rel, pairs):
 
 
 edit("CMakeLists.txt", [("    src/version.cpp\n", "    src/version.cpp\n    src/debug_hook.cpp\n    src/debug_dred.cpp\n")])
+# debug_hook.cpp compiles into EDPE_CORE and includes imgui.h. EDPE_IMGUI declares its
+# include dirs PUBLIC but is defined below EDPE_CORE, so add an explicit forward link.
+edit("CMakeLists.txt", [("target_link_libraries(EDPE_CORE PUBLIC d3dcompiler dbghelp)\n",
+                         "target_link_libraries(EDPE_CORE PUBLIC d3dcompiler dbghelp EDPE_IMGUI)\n")])
 # DRED (Device Removed Extended Data) for the bridge's D3D12 devices: forced on before each device is created, devices
 # registered after creation, polled once per frame from EdpeDebugTick. The calls are inline no-ops until debug_dred.cpp
 # is linked, so test targets that compile d3d12_bridge.cpp are unaffected.
