@@ -343,7 +343,7 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
         Set-IniValue $ini 'Upscaler' 'Sharpness' $Sharpness.ToString('0.00', $inv)
         Set-IniValue $ini 'Overlay' 'EnableProfiler' $(if ($EdpeProfiler) { 1 } else { 0 })
     }
-    Set-IniValue $ini 'Overlay' 'DEV' 1    # the module loads only when DEV=1
+    Set-IniValue $ini 'Overlay' 'DEV' 1    # dev mode: the hook loads edpe_debug.dll when DEV=1 ([Overlay] first, [General] fallback per config.h)
 
     $name = (Get-Content (Join-Path $archive 'build.txt') | Where-Object { $_ -like 'name=*' } | Select-Object -First 1) -replace '^name=', ''
     $build = if ($name -and $name -ne 'undefined') { "$name@$sha" } else { $sha }

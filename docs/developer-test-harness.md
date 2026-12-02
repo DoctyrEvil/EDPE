@@ -20,7 +20,7 @@ If a behavior can be checked without the game, write a test in `tests/` instead.
 1. `edpe-test.ps1 Build` checks out the commit under test in a throwaway, detached worktree (never the branch itself).
 2. `apply_hook.py` copies the host-side hook into that worktree's `src/` and makes small anchored edits. If a file changed so that an anchor no longer matches, it stops with an error.
 3. The proxy (`dxgi.dll`) and the module (`edpe_debug.dll`) are built and stored in a per-commit archive, so a build can be deployed again without rebuilding.
-4. The hook loads `edpe_debug.dll` only when `[Overlay] DEV=1`. Without the module the hooked proxy does nothing extra.
+4. The hook loads `edpe_debug.dll` when dev mode is on: config reads `[Overlay] DEV` first, then falls back to `[General] DEV` (`config.h`). Without the module the hooked proxy does nothing extra.
 5. `Deploy` copies the build into the game folder, and `Collect` copies the results out.
 
 The module talks to the hook through a versioned C ABI (`tools/edpe_debug/include/edpe_debug_api.h`), so it never includes EDPE headers.
