@@ -162,7 +162,12 @@ void capApplyPhase() {
         capEvent("phase_pending_confirm", d);
         return;
     }
-    g_host->setFrameGenBackend(0);
+    if (g_host->setFrameGenBackend(0) != 1) {  // Fix C: a refused disable faults now (off-window must be FG-off)
+        g_host->log(L"EDPE debug: capture fault, setFrameGenBackend(0) refused");
+        g_cap.failed = true;
+        g_cap.failReason = "setFrameGenBackend refused";
+        return;  // no stamp: tickCapture faults the capture
+    }
     capSetMenu(p.menu);
     g_cap.phaseStartMs = nowMs();
     g_cap.dt.clear();
@@ -327,6 +332,7 @@ void tickCapture() {
     int cfg = 0, act = 0, pau = 0;
     float rfps = 0, pfps = 0;
     g_host->getFrameGenState(&cfg, &act, &pau, &rfps, &pfps);
+    (void)cfg; (void)act; (void)rfps;  // only pau and pfps are consumed here
 
     if (g_cap.pendingConfirm) {
         // Fix A/B: the FG-on phase does not measure until frame generation is confirmed engaged.
