@@ -25,7 +25,9 @@ struct Capture {
     bool finishing = false;
     bool pendingConfirm = false;  // waiting for FG to engage before measuring this phase
     bool failed = false;          // a fault was raised; tickCapture tears the capture down
+    const char* failReason = nullptr;  // why the capture faulted; set at the fault site with tickCapture's teardown
     double pendingSinceMs = 0;    // when the current phase started waiting for FG confirm
+    bool pausedLogged = false;    // Fix D edge-trigger: pause logged once per episode
     std::vector<CapPhase> phases;
     size_t current = 0;
     double phaseStartMs = 0;
@@ -148,6 +150,7 @@ void capApplyPhase() {
         if (g_host->setFrameGenBackend(1) != 1) {
             g_host->log(L"EDPE debug: capture fault, setFrameGenBackend(1) refused");
             g_cap.failed = true;
+            g_cap.failReason = "setFrameGenBackend refused";
             return;  // no stamp, no pending: tickCapture faults the capture
         }
         capSetMenu(p.menu);
@@ -224,6 +227,7 @@ void startCapture(int provider) {
     g_host->selectProvider(provider);
     if (g_host->setFrameGenBackend(0) != 1) {  // Fix C: log only; a capture that never started cannot fault
         g_host->log(L"EDPE debug: setFrameGenBackend(0) refused at capture start");
+        g_cap.summary << "warning: setFrameGenBackend(0) refused at capture start (FG-on phases still gated)\n";
     }
 
     wchar_t cmd[2048];
@@ -246,6 +250,11 @@ void startCapture(int provider) {
 
     g_cap.active = true;
     g_cap.finishing = false;
+    g_cap.pendingConfirm = false;
+    g_cap.failed = false;
+    g_cap.failReason = nullptr;
+    g_cap.pendingSinceMs = 0;
+    g_cap.pausedLogged = false;
     g_cap.current = 0;
     g_cap.frames = 0;
     g_cap.lastTickMs = 0;
@@ -314,11 +323,13 @@ void tickCapture() {
 
     ++g_cap.frames;
 
+    // One getFrameGenState read per frame, reused by the pending gate and Fix D.
+    int cfg = 0, act = 0, pau = 0;
+    float rfps = 0, pfps = 0;
+    g_host->getFrameGenState(&cfg, &act, &pau, &rfps, &pfps);
+
     if (g_cap.pendingConfirm) {
         // Fix A/B: the FG-on phase does not measure until frame generation is confirmed engaged.
-        int cfg = 0, act = 0, pau = 0;
-        float rfps = 0, pfps = 0;
-        g_host->getFrameGenState(&cfg, &act, &pau, &rfps, &pfps);
         const bool fsr4Ok = g_cap.provider != EDPE_DEBUG_PROVIDER_FSR4 || g_host->isFsr4Running();
         if (g_host->isFrameGenActive() && fsr4Ok) {
             g_cap.pendingConfirm = false;
@@ -330,9 +341,11 @@ void tickCapture() {
             capEvent("phase_start", d);  // Q2: log records confirm time + presented fps at each on-phase
             MessageBeep(MB_OK);
         } else if (now - g_cap.pendingSinceMs >= kFgConfirmTimeoutMs) {
-            // Fix A step 4: FG never engaged within the timeout; fault and tear down.
+            // Fix A step 4 / Fix B: FG never engaged (or FSR 4 dropped) within the timeout; fault and tear down.
             g_host->log(L"EDPE debug: capture fault, frame generation not confirmed within timeout");
             g_cap.failed = true;
+            g_cap.failReason = (g_cap.provider == EDPE_DEBUG_PROVIDER_FSR4 && !g_host->isFsr4Running())
+                                   ? "fsr4 provider dropped" : "fg not confirmed";
         }
     } else {
         if (g_cap.lastTickMs > 0) g_cap.dt.push_back(now - g_cap.lastTickMs);
@@ -340,11 +353,14 @@ void tickCapture() {
         // Fix D: extend paused windows. During post-confirm "on" measure windows, a menu pause must not
         // pollute FG-on numbers: clear dt and re-stamp so the window restarts once the menu closes.
         if (g_cap.current < g_cap.phases.size() && g_cap.phases[g_cap.current].fg) {
-            int cfg = 0, act = 0, pau = 0;
-            float rfps = 0, pfps = 0;
-            g_host->getFrameGenState(&cfg, &act, &pau, &rfps, &pfps);
-            if (pau) {
+            const bool nowPaused = pau != 0;
+            if (nowPaused && !g_cap.pausedLogged) {  // edge-trigger: log once per pause episode, not every frame
                 g_host->log(L"EDPE debug: capture FG paused for menu, extending measure window");
+                g_cap.pausedLogged = true;
+            } else if (!nowPaused) {
+                g_cap.pausedLogged = false;
+            }
+            if (nowPaused) {
                 g_cap.dt.clear();
                 g_cap.phaseStartMs = now;
             }
@@ -372,9 +388,7 @@ void tickCapture() {
     if (g_cap.failed) {
         // Fix A step 6 / Fix B: fault teardown is capFinish()-equivalent — restores state, stops PresentMon,
         // closes csv/summary; a bare return would leave g_cap.active true with no files written.
-        const char* reason = "fg not confirmed";
-        if (g_cap.pendingConfirm && g_cap.provider == EDPE_DEBUG_PROVIDER_FSR4 && !g_host->isFsr4Running())
-            reason = "fsr4 provider dropped";  // Fix B: FSR 4 not running at an FG-on phase
+        const char* reason = g_cap.failReason ? g_cap.failReason : "fg not confirmed";
         capEvent("capture_fault", reason);
         g_cap.summary << "result: FAILED (" << reason << ")\n";
         capFinish();  // never reentrant from capApplyPhase; runs here from tickCapture's failed-check
