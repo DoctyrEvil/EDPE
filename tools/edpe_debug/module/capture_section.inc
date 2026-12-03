@@ -173,13 +173,24 @@ void capApplyPhase() {
     }
     capSetMenu(p.menu);
     // Fix P-B: an off phase measures only after FG presentation actually stops (presented-fps cadence).
-    g_cap.pendingOff = true;
-    g_cap.pendingConfirm = false;
-    g_cap.pendingSinceMs = nowMs();
+    // Only needed when the previous phase had FG on; after an off phase (or the settle at capture start,
+    // where startCapture already forced the backend off) cadence is proven — stamp immediately.
+    const bool fgWasOn = g_cap.current > 0 && g_cap.phases[g_cap.current - 1].fg;
+    if (fgWasOn) {
+        g_cap.pendingOff = true;
+        g_cap.pendingConfirm = false;
+        g_cap.pendingSinceMs = nowMs();
+        char d[96];
+        std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f", g_cap.current, p.name.c_str(), p.seconds);
+        capEvent("phase_pending_off", d);
+        return;
+    }
+    g_cap.phaseStartMs = nowMs();
+    g_cap.dt.clear();
     char d[96];
     std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f", g_cap.current, p.name.c_str(), p.seconds);
-    capEvent("phase_pending_off", d);
-    return;
+    capEvent("phase_start", d);
+    MessageBeep(MB_OK);
 }
 
 void capWriteSummaryLine(const CapPhase& p) {
@@ -345,10 +356,10 @@ void tickCapture() {
     if (g_cap.pendingConfirm) {
         // Fix A/B/P-A: the FG-on phase does not measure until presentation cadence proves FG engaged.
         // rfps is the rendered (simulation) rate and stays live during FG; pfps is the presented rate.
-        // 1.5x rfps proves real interpolation (2x -> ~120 vs ~60); no marker fallback — module ticks
-        // run at rendered rate and can never show the presented cadence (review round 1, R1).
+        // 1.4x rfps proves real interpolation (2x -> ~120 vs ~60) with VRR tolerance; no marker fallback —
+        // module ticks run at rendered rate and can never show the presented cadence (review round 1, R1).
         const bool fsr4Ok = g_cap.provider != EDPE_DEBUG_PROVIDER_FSR4 || g_host->isFsr4Running();
-        const bool cadenceOk = rfps > 0 && pfps >= 1.5 * rfps;
+        const bool cadenceOk = rfps > 0 && pfps >= 1.4 * rfps;
         if (g_host->isFrameGenActive() && fsr4Ok && cadenceOk) {
             g_cap.pendingConfirm = false;
             g_cap.phaseStartMs = nowMs();
