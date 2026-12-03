@@ -3,6 +3,7 @@
 // of frame generation off/on phases (the same call the menu combo makes), logging every transition with the QPC time in
 // milliseconds. AMD's PresentMon runs as a child process attached to this process and writes its CSV with --qpc_time_ms,
 // so each PresentMon row joins exactly to the events (tools/analyze_capture.py). No hand timing is needed.
+// Note: self-test measures upscalers only; frame generation is measured by this capture section (Fix F).
 //
 // edpe_debug.ini keys ([Debug]):
 //   CaptureProvider=4           4 = AMD FSR 4.1.2, 31 = AMD FSR 3.1.2
@@ -22,6 +23,9 @@ struct CapPhase {
 struct Capture {
     bool active = false;
     bool finishing = false;
+    bool pendingConfirm = false;  // waiting for FG to engage before measuring this phase
+    bool failed = false;          // a fault was raised; tickCapture tears the capture down
+    double pendingSinceMs = 0;    // when the current phase started waiting for FG confirm
     std::vector<CapPhase> phases;
     size_t current = 0;
     double phaseStartMs = 0;
@@ -133,9 +137,29 @@ void capSetMenu(int wanted) {
     PostMessageW(s.best, WM_KEYUP, VK_F5, static_cast<LPARAM>(0xC0000001));
 }
 
+// Confirm timeout for an FG-on phase: if frame generation is not active within this window the capture faults.
+// 2 s is generous against the observed ~175 ms FG arm (docs/known-issues/frame-stalls.md) without masking a dead enable.
+constexpr double kFgConfirmTimeoutMs = 2000.0;
+
 void capApplyPhase() {
     const CapPhase& p = g_cap.phases[g_cap.current];
-    g_host->setFrameGenBackend(p.fg ? 1 : 0);
+    if (p.fg) {
+        // Fix C: a refused enable faults now; tickCapture's failed-check runs the teardown.
+        if (g_host->setFrameGenBackend(1) != 1) {
+            g_host->log(L"EDPE debug: capture fault, setFrameGenBackend(1) refused");
+            g_cap.failed = true;
+            return;  // no stamp, no pending: tickCapture faults the capture
+        }
+        capSetMenu(p.menu);
+        // Fix A: wait for FG to engage before measuring; phaseStartMs is stamped on confirm in tickCapture.
+        g_cap.pendingConfirm = true;
+        g_cap.pendingSinceMs = nowMs();
+        char d[96];
+        std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f", g_cap.current, p.name.c_str(), p.seconds);
+        capEvent("phase_pending_confirm", d);
+        return;
+    }
+    g_host->setFrameGenBackend(0);
     capSetMenu(p.menu);
     g_cap.phaseStartMs = nowMs();
     g_cap.dt.clear();
@@ -198,7 +222,9 @@ void startCapture(int provider) {
                   << (provider == EDPE_DEBUG_PROVIDER_FSR4 ? "FSR 4.1.2" : "FSR 3.1.2") << "\n";
 
     g_host->selectProvider(provider);
-    g_host->setFrameGenBackend(0);
+    if (g_host->setFrameGenBackend(0) != 1) {  // Fix C: log only; a capture that never started cannot fault
+        g_host->log(L"EDPE debug: setFrameGenBackend(0) refused at capture start");
+    }
 
     wchar_t cmd[2048];
     swprintf_s(cmd,
@@ -233,9 +259,10 @@ void startCapture(int provider) {
 
 void capFinish() {
     // Restore what the capture changed.
-    g_host->setFrameGenBackend(g_cap.savedFg);
-    g_host->setState(g_cap.savedBackend, g_cap.savedMode, g_cap.savedFsr4);
-    capEvent("capture_end", "state restored");
+    if (g_host->setFrameGenBackend(g_cap.savedFg) != 1)  // Fix C: log only; never fault a finished capture
+        g_host->log(L"EDPE debug: setFrameGenBackend restore refused");
+    g_host->setState(g_cap.savedBackend, g_cap.savedMode, g_cap.savedFsr4);  // Fix E: setState(savedBackend, savedMode, savedFsr4) is the provider restore
+    capEvent("capture_end", g_cap.failed ? "state restored after fault" : "state restored");
     g_cap.finishing = true;
     g_cap.finishDeadlineMs = nowMs() + 10000.0;
 }
@@ -286,7 +313,43 @@ void tickCapture() {
     }
 
     ++g_cap.frames;
-    if (g_cap.lastTickMs > 0) g_cap.dt.push_back(now - g_cap.lastTickMs);
+
+    if (g_cap.pendingConfirm) {
+        // Fix A/B: the FG-on phase does not measure until frame generation is confirmed engaged.
+        int cfg = 0, act = 0, pau = 0;
+        float rfps = 0, pfps = 0;
+        g_host->getFrameGenState(&cfg, &act, &pau, &rfps, &pfps);
+        const bool fsr4Ok = g_cap.provider != EDPE_DEBUG_PROVIDER_FSR4 || g_host->isFsr4Running();
+        if (g_host->isFrameGenActive() && fsr4Ok) {
+            g_cap.pendingConfirm = false;
+            g_cap.phaseStartMs = nowMs();
+            g_cap.dt.clear();  // frames before confirm are neither measured nor carried over
+            char d[160];
+            std::snprintf(d, sizeof(d), "phase=%zu confirm_ms=%.0f pfps=%.1f", g_cap.current,
+                          nowMs() - g_cap.pendingSinceMs, pfps);
+            capEvent("phase_start", d);  // Q2: log records confirm time + presented fps at each on-phase
+            MessageBeep(MB_OK);
+        } else if (now - g_cap.pendingSinceMs >= kFgConfirmTimeoutMs) {
+            // Fix A step 4: FG never engaged within the timeout; fault and tear down.
+            g_host->log(L"EDPE debug: capture fault, frame generation not confirmed within timeout");
+            g_cap.failed = true;
+        }
+    } else {
+        if (g_cap.lastTickMs > 0) g_cap.dt.push_back(now - g_cap.lastTickMs);
+
+        // Fix D: extend paused windows. During post-confirm "on" measure windows, a menu pause must not
+        // pollute FG-on numbers: clear dt and re-stamp so the window restarts once the menu closes.
+        if (g_cap.current < g_cap.phases.size() && g_cap.phases[g_cap.current].fg) {
+            int cfg = 0, act = 0, pau = 0;
+            float rfps = 0, pfps = 0;
+            g_host->getFrameGenState(&cfg, &act, &pau, &rfps, &pfps);
+            if (pau) {
+                g_host->log(L"EDPE debug: capture FG paused for menu, extending measure window");
+                g_cap.dt.clear();
+                g_cap.phaseStartMs = now;
+            }
+        }
+    }
     g_cap.lastTickMs = now;
 
     if (now - g_cap.markerMs >= 1000.0) {
@@ -296,11 +359,29 @@ void tickCapture() {
 
     char st[160];
     const CapPhase& cur = g_cap.phases[g_cap.current];
-    std::snprintf(st, sizeof(st), "capture: phase %zu/%zu fg=%s (%.0f s left)", g_cap.current + 1, g_cap.phases.size(),
-                  cur.name.c_str(), std::max(0.0, cur.seconds - (now - g_cap.phaseStartMs) / 1000.0));
+    if (g_cap.pendingConfirm) {
+        // Fix A step 5: phaseStartMs is unset while pending; never print a bogus "s left".
+        std::snprintf(st, sizeof(st), "capture: confirming FG... (phase %zu/%zu)", g_cap.current + 1, g_cap.phases.size());
+    } else {
+        std::snprintf(st, sizeof(st), "capture: phase %zu/%zu fg=%s (%.0f s left)", g_cap.current + 1, g_cap.phases.size(),
+                      cur.name.c_str(), std::max(0.0, cur.seconds - (now - g_cap.phaseStartMs) / 1000.0));
+    }
     g_cap.statusText = st;
 
-    if (now - g_cap.phaseStartMs >= cur.seconds * 1000.0) {
+    // Fix A step 1 / fault teardown: an un-confirmed phase never rolls over on time alone; a fault ends the capture.
+    if (g_cap.failed) {
+        // Fix A step 6 / Fix B: fault teardown is capFinish()-equivalent — restores state, stops PresentMon,
+        // closes csv/summary; a bare return would leave g_cap.active true with no files written.
+        const char* reason = "fg not confirmed";
+        if (g_cap.pendingConfirm && g_cap.provider == EDPE_DEBUG_PROVIDER_FSR4 && !g_host->isFsr4Running())
+            reason = "fsr4 provider dropped";  // Fix B: FSR 4 not running at an FG-on phase
+        capEvent("capture_fault", reason);
+        g_cap.summary << "result: FAILED (" << reason << ")\n";
+        capFinish();  // never reentrant from capApplyPhase; runs here from tickCapture's failed-check
+        return;
+    }
+
+    if (!g_cap.pendingConfirm && now - g_cap.phaseStartMs >= cur.seconds * 1000.0) {
         capWriteSummaryLine(cur);
         ++g_cap.current;
         if (g_cap.current >= g_cap.phases.size()) {
