@@ -350,29 +350,22 @@ void tickCapture() {
 
     if (g_cap.pendingConfirm) {
         // Fix A/B/P-A: the FG-on phase does not measure until presentation cadence proves FG engaged.
+        // rfps is the rendered (simulation) rate and stays live during FG; pfps is the presented rate.
+        // 1.5x rfps proves real interpolation (2x -> ~120 vs ~60); no marker fallback — module ticks
+        // run at rendered rate and can never show the presented cadence (review round 1, R1).
         const bool fsr4Ok = g_cap.provider != EDPE_DEBUG_PROVIDER_FSR4 || g_host->isFsr4Running();
-        // Marker-cadence fallback (Q1): telemetry pfps can lag; count real frames over a 1 s window.
-        if (g_cap.markerWindowStartMs == 0) g_cap.markerWindowStartMs = now;
-        ++g_cap.markerWindowFrames;
-        const double windowMs = now - g_cap.markerWindowStartMs;
-        const double markerFps = windowMs > 500.0 ? g_cap.markerWindowFrames * 1000.0 / windowMs : 0.0;
-        const bool telemetryOk = rfps > 0 && pfps >= 1.5 * rfps;
-        const bool targetOk = rfps > 0 && pfps >= 0.9 * rfps * g_cap.fgMultiplier;
-        const bool markerOk = rfps > 0 && pfps == 0 && markerFps >= 1.5 * rfps;
-        if (g_host->isFrameGenActive() && fsr4Ok && (telemetryOk || targetOk || markerOk)) {
+        const bool cadenceOk = rfps > 0 && pfps >= 1.5 * rfps;
+        if (g_host->isFrameGenActive() && fsr4Ok && cadenceOk) {
             g_cap.pendingConfirm = false;
             g_cap.phaseStartMs = nowMs();
             g_cap.dt.clear();  // frames before confirm are neither measured nor carried over
             char d[160];
-            std::snprintf(d, sizeof(d), "phase=%zu confirm_ms=%.0f pfps=%.1f rfps=%.1f via=%s", g_cap.current,
-                          nowMs() - g_cap.pendingSinceMs, pfps, rfps,
-                          markerOk ? "marker-cadence" : "pfps");  // card: record which path confirmed
+            std::snprintf(d, sizeof(d), "phase=%zu confirm_ms=%.0f pfps=%.1f rfps=%.1f", g_cap.current,
+                          nowMs() - g_cap.pendingSinceMs, pfps, rfps);
             capEvent("phase_start", d);
             MessageBeep(MB_OK);
         } else if (now - g_cap.pendingSinceMs >= kFgConfirmTimeoutMs) {
             // Fix A step 4 / Fix B: FG never engaged (or FSR 4 dropped) within the timeout; fault and tear down.
-            // Note: rfps is the *rendered* (simulation) rate and stays live during FG; pfps==0 means
-            // telemetry never reported the engaged state — that is a fault, not a marker-fallback case.
             g_host->log(L"EDPE debug: capture fault, frame generation not confirmed within timeout");
             g_cap.failed = true;
             g_cap.failReason = (g_cap.provider == EDPE_DEBUG_PROVIDER_FSR4 && !g_host->isFsr4Running())
@@ -387,9 +380,10 @@ void tickCapture() {
             g_cap.phaseStartMs = nowMs();
             g_cap.dt.clear();  // frames before off-confirm are neither measured nor carried over
             char d[160];
-            std::snprintf(d, sizeof(d), "phase=%zu confirm_ms=%.0f pfps=%.1f rfps=%.1f", g_cap.current,
+            std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f confirm_ms=%.0f pfps=%.1f rfps=%.1f",
+                          g_cap.current, g_cap.phases[g_cap.current].name.c_str(), g_cap.phases[g_cap.current].seconds,
                           nowMs() - g_cap.pendingSinceMs, pfps, rfps);
-            capEvent("phase_off_confirmed", d);
+            capEvent("phase_start", d);  // off-confirm also emits phase_start so analyze_capture sees the window (R1)
             MessageBeep(MB_OK);
         } else if (now - g_cap.pendingSinceMs >= kFgConfirmTimeoutMs) {
             // Fix P-B: FG kept presenting after the off-switch — the presenter-latch failure mode.
