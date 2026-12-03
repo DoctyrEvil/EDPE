@@ -251,8 +251,11 @@ void startCapture(int provider) {
         g_cap.summary << "warning: setFrameGenBackend(0) refused at capture start (FG-on phases still gated)\n";
     }
 
-    // Fix P-A/Q3: thresholds come from the configured multiplier, not a hardcoded 2x.
+    // Fix P-A/Q3: record the configured multiplier in the summary (diagnostic); live thresholds are fixed
+    // 1.4x on / 1.2x off ratios, which hold for any multiplier >= 2.
     g_cap.fgMultiplier = std::max(2, static_cast<int>(GetPrivateProfileIntW(L"FrameGeneration", L"Multiplier", 2, (moduleDir() + L"edpe.ini").c_str())));
+    g_cap.summary << "fg multiplier=" << g_cap.fgMultiplier << "\n";
+
     wchar_t cmd[2048];
     swprintf_s(cmd,
                L"\"%s\" --process_id %lu --output_file \"%spresentmon.csv\" --session_name EDPEDbg%lu --timed %d "
@@ -351,7 +354,7 @@ void tickCapture() {
     int cfg = 0, act = 0, pau = 0;
     float rfps = 0, pfps = 0;
     g_host->getFrameGenState(&cfg, &act, &pau, &rfps, &pfps);
-    (void)cfg; (void)act; (void)rfps;  // only pau and pfps are consumed here
+    (void)cfg; (void)act;  // pau, rfps and pfps are consumed by the pending gates below
 
     if (g_cap.pendingConfirm) {
         // Fix A/B/P-A: the FG-on phase does not measure until presentation cadence proves FG engaged.
