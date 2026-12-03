@@ -29,9 +29,7 @@ struct Capture {
     const char* failReason = nullptr;  // why the capture faulted; set at the fault site with tickCapture's teardown
     double pendingSinceMs = 0;    // when the current phase started waiting for FG confirm
     bool pausedLogged = false;    // Fix D edge-trigger: pause logged once per episode
-    int fgMultiplier = 2;             // Fix P-A/Q3: [FrameGeneration] Multiplier, read at capture start
-    double markerWindowStartMs = 0;   // Fix P-A fallback: start of the current marker-rate measurement window
-    size_t markerWindowFrames = 0;    // Fix P-A fallback: frames counted in that window
+    int fgMultiplier = 2;             // Fix P-A/Q3: [FrameGeneration] Multiplier, read at capture start (diagnostic)
     std::vector<CapPhase> phases;
     size_t current = 0;
     double phaseStartMs = 0;
@@ -178,8 +176,6 @@ void capApplyPhase() {
     g_cap.pendingOff = true;
     g_cap.pendingConfirm = false;
     g_cap.pendingSinceMs = nowMs();
-    g_cap.markerWindowStartMs = 0;
-    g_cap.markerWindowFrames = 0;
     char d[96];
     std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f", g_cap.current, p.name.c_str(), p.seconds);
     capEvent("phase_pending_off", d);
@@ -272,8 +268,6 @@ void startCapture(int provider) {
     g_cap.failReason = nullptr;
     g_cap.pendingSinceMs = 0;
     g_cap.pausedLogged = false;
-    g_cap.markerWindowStartMs = 0;
-    g_cap.markerWindowFrames = 0;
     g_cap.current = 0;
     g_cap.frames = 0;
     g_cap.lastTickMs = 0;
