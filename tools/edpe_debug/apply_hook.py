@@ -43,18 +43,29 @@ def edit(rel, pairs):
     path.write_bytes(text.replace("\n", nl).encode("utf-8"))
 
 
-edit("CMakeLists.txt", [("    src/version.cpp\n", "    src/version.cpp\n    src/debug_hook.cpp\n    src/debug_dred.cpp\n")])
-# debug_hook.cpp compiles into EDPE_CORE and includes imgui.h. EDPE_IMGUI declares its
-# include dirs PUBLIC but is defined below EDPE_CORE, so add an explicit forward link.
-# Idempotent: rehearsal@e04f0f7 already carries the linked line; master does not. edit()
-# requires exactly one occurrence, so only run it when the plain line is present; if the
-# linked line is already there, nothing to do. Fail loudly when neither form exists.
+# Two CMake layouts exist across the EDPE branches: master/rehearsal compiles the proxy
+# sources into a static EDPE_CORE (version.cpp in its source list, linked against
+# EDPE_IMGUI), while feat/FSR4 compiles them straight into the EDPE_DXGI SHARED target
+# (dxgi_proxy.def is its last source, imgui already linked). Pick the edit by layout and
+# fail loudly when neither matches, so a drifted tree never builds without the hook.
+_cml_text = (_cml := tree / "CMakeLists.txt").read_text(encoding="utf-8")
+_hook_srcs = "    src/debug_hook.cpp\n    src/debug_dred.cpp\n"
+if _cml_text.count("    src/version.cpp\n") == 1:
+    edit("CMakeLists.txt", [("    src/version.cpp\n", "    src/version.cpp\n" + _hook_srcs)])
+elif _cml_text.count("    src/dxgi_proxy.def\n") == 1:
+    edit("CMakeLists.txt", [("    src/dxgi_proxy.def\n", _hook_srcs + "    src/dxgi_proxy.def\n")])
+else:
+    sys.exit("no CMake source-list anchor (version.cpp / dxgi_proxy.def) in CMakeLists.txt")
+# debug_hook.cpp includes imgui.h and the proxy target needs EDPE_IMGUI's include dirs.
+# master/rehearsal: EDPE_IMGUI is defined below EDPE_CORE, so add an explicit forward
+# link (idempotent: rehearsal@e04f0f7 already carries the linked line). feat/FSR4: the
+# proxy target already links EDPE_IMGUI PRIVATE, nothing to do.
 _plain = "target_link_libraries(EDPE_CORE PUBLIC d3dcompiler dbghelp)\n"
 _linked = "target_link_libraries(EDPE_CORE PUBLIC d3dcompiler dbghelp EDPE_IMGUI)\n"
-_cml_text = (_cml := tree / "CMakeLists.txt").read_text(encoding="utf-8")
+_dxgi_imgui = "target_link_libraries(EDPE_DXGI PRIVATE EDPE_IMGUI"
 if _plain in _cml_text:
     edit("CMakeLists.txt", [(_plain, _linked)])
-elif _linked not in _cml_text:
+elif _linked not in _cml_text and _dxgi_imgui not in _cml_text:
     sys.exit("anchor count 0 (need 1) in CMakeLists.txt: %r" % (_plain[:70],))
 # DRED (Device Removed Extended Data) for the bridge's D3D12 devices: forced on before each device is created, devices
 # registered after creation, polled once per frame from EdpeDebugTick. The calls are inline no-ops until debug_dred.cpp
@@ -78,8 +89,11 @@ edit("src/ui.cpp", [
     ('#include "ui.h"\n', '#include "ui.h"\n#include "debug_hook.h"\n'),
     ("    } // if (draw_menu)\n\n\n    ImGui::Render();\n",
      "    } // if (draw_menu)\n\n    EdpeDebugFrame(cfg.devMode, draw_menu);\n\n    ImGui::Render();\n"),
-    ("    if (!show_menu && !show_perf && !show_debug_view) {\n",
-     "    EdpeDebugTick(cfg.devMode);\n    if (!show_menu && !show_perf && !show_debug_view) {\n"),
+    # Anchor on the early-return body, not just the if: EdpeDebugTick must run every frame
+    # (it logs timeline markers and polls DRED), so it goes before the return, not inside
+    # the branch. The if-line alone would match a drifted tree and silently skip the tick.
+    ("    if (!show_menu && !show_perf && !show_debug_view) {\n        std::lock_guard lock(input_mutex);\n",
+     "    EdpeDebugTick(cfg.devMode);\n    if (!show_menu && !show_perf && !show_debug_view) {\n        std::lock_guard lock(input_mutex);\n"),
 ])
 # Log every ResizeBuffers call from the game, so a test can see whether a window change (for example a frame change
 # after frame generation teardown, or a switch between windowed and fullscreen) made the game resize its swap chain.
@@ -95,14 +109,19 @@ edit("src/dxgi_observer.cpp", [
      "    UiOnResize(swap_chain);\n"),
 ])
 # Bounce-state summary, written into every timeline marker by the hook (always applied: it only adds a function).
+# It goes at file scope, right before ContextCensusOnPresent: the bounce object in context_census.cpp lives in an
+# anonymous namespace (internal linkage), so a summary placed there would not link from debug_hook.cpp. The
+# function owns its own CbMapBounce instance and reads only the counters that survive reset(); mode/autoState/
+# lastTripReason read 0 (Default), which is honest for a process-wide marker line and never touches game state.
 edit("src/context_census.cpp", [
     ("void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame, UINT flags) {\n",
      "void EdpeDebugBounceSummary(wchar_t* out, size_t count) {\n"
+     "    static edpe::CbMapBounce s_edpeDebugBounce;\n"
      "    swprintf_s(out, count, L\"bounce(mode=%d auto=%d tripped=%d reason=%d bounced=%llu flushed=%llu open=%zu)\",\n"
-     "               static_cast<int>(s_cb_map_bounce.mode()), static_cast<int>(s_cb_map_bounce.autoState()),\n"
-     "               s_cb_map_bounce.isTripped() ? 1 : 0, static_cast<int>(s_cb_map_bounce.lastTripReason()),\n"
-     "               static_cast<unsigned long long>(s_cb_map_bounce.bouncedMapCount()),\n"
-     "               static_cast<unsigned long long>(s_cb_map_bounce.flushedUnmapCount()), s_cb_map_bounce.openSlotCount());\n"
+     "               static_cast<int>(s_edpeDebugBounce.mode()), static_cast<int>(s_edpeDebugBounce.autoState()),\n"
+     "               s_edpeDebugBounce.isTripped() ? 1 : 0, static_cast<int>(s_edpeDebugBounce.lastTripReason()),\n"
+     "               static_cast<unsigned long long>(s_edpeDebugBounce.bouncedMapCount()),\n"
+     "               static_cast<unsigned long long>(s_edpeDebugBounce.flushedUnmapCount()), s_edpeDebugBounce.openSlotCount());\n"
      "}\n\n"
      "void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame, UINT flags) {\n"),
 ])
