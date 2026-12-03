@@ -24,10 +24,14 @@ struct Capture {
     bool active = false;
     bool finishing = false;
     bool pendingConfirm = false;  // waiting for FG to engage before measuring this phase
+    bool pendingOff = false;      // Fix P-B: waiting for FG to disengage before measuring an off phase
     bool failed = false;          // a fault was raised; tickCapture tears the capture down
     const char* failReason = nullptr;  // why the capture faulted; set at the fault site with tickCapture's teardown
     double pendingSinceMs = 0;    // when the current phase started waiting for FG confirm
     bool pausedLogged = false;    // Fix D edge-trigger: pause logged once per episode
+    int fgMultiplier = 2;             // Fix P-A/Q3: [FrameGeneration] Multiplier, read at capture start
+    double markerWindowStartMs = 0;   // Fix P-A fallback: start of the current marker-rate measurement window
+    size_t markerWindowFrames = 0;    // Fix P-A fallback: frames counted in that window
     std::vector<CapPhase> phases;
     size_t current = 0;
     double phaseStartMs = 0;
@@ -154,9 +158,10 @@ void capApplyPhase() {
             return;  // no stamp, no pending: tickCapture faults the capture
         }
         capSetMenu(p.menu);
-        // Fix A: wait for FG to engage before measuring; phaseStartMs is stamped on confirm in tickCapture.
+        // Fix A/P-A: wait for FG to engage before measuring; phaseStartMs is stamped on confirm in tickCapture.
         g_cap.pendingConfirm = true;
-        g_cap.pendingSinceMs = nowMs();
+        g_cap.pendingOff = false;
+        g_cap.pendingSinceMs = nowMs();  // plan L26: clock starts at first frame where configuredBackend != Off
         char d[96];
         std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f", g_cap.current, p.name.c_str(), p.seconds);
         capEvent("phase_pending_confirm", d);
@@ -169,12 +174,16 @@ void capApplyPhase() {
         return;  // no stamp: tickCapture faults the capture
     }
     capSetMenu(p.menu);
-    g_cap.phaseStartMs = nowMs();
-    g_cap.dt.clear();
+    // Fix P-B: an off phase measures only after FG presentation actually stops (presented-fps cadence).
+    g_cap.pendingOff = true;
+    g_cap.pendingConfirm = false;
+    g_cap.pendingSinceMs = nowMs();
+    g_cap.markerWindowStartMs = 0;
+    g_cap.markerWindowFrames = 0;
     char d[96];
     std::snprintf(d, sizeof(d), "phase=%zu name=%s seconds=%.0f", g_cap.current, p.name.c_str(), p.seconds);
-    capEvent("phase_start", d);
-    MessageBeep(MB_OK);
+    capEvent("phase_pending_off", d);
+    return;
 }
 
 void capWriteSummaryLine(const CapPhase& p) {
@@ -235,6 +244,8 @@ void startCapture(int provider) {
         g_cap.summary << "warning: setFrameGenBackend(0) refused at capture start (FG-on phases still gated)\n";
     }
 
+    // Fix P-A/Q3: thresholds come from the configured multiplier, not a hardcoded 2x.
+    g_cap.fgMultiplier = std::max(2, static_cast<int>(GetPrivateProfileIntW(L"FrameGeneration", L"Multiplier", 2, (moduleDir() + L"edpe.ini").c_str())));
     wchar_t cmd[2048];
     swprintf_s(cmd,
                L"\"%s\" --process_id %lu --output_file \"%spresentmon.csv\" --session_name EDPEDbg%lu --timed %d "
@@ -256,10 +267,13 @@ void startCapture(int provider) {
     g_cap.active = true;
     g_cap.finishing = false;
     g_cap.pendingConfirm = false;
+    g_cap.pendingOff = false;
     g_cap.failed = false;
     g_cap.failReason = nullptr;
     g_cap.pendingSinceMs = 0;
     g_cap.pausedLogged = false;
+    g_cap.markerWindowStartMs = 0;
+    g_cap.markerWindowFrames = 0;
     g_cap.current = 0;
     g_cap.frames = 0;
     g_cap.lastTickMs = 0;
@@ -335,23 +349,53 @@ void tickCapture() {
     (void)cfg; (void)act; (void)rfps;  // only pau and pfps are consumed here
 
     if (g_cap.pendingConfirm) {
-        // Fix A/B: the FG-on phase does not measure until frame generation is confirmed engaged.
+        // Fix A/B/P-A: the FG-on phase does not measure until presentation cadence proves FG engaged.
         const bool fsr4Ok = g_cap.provider != EDPE_DEBUG_PROVIDER_FSR4 || g_host->isFsr4Running();
-        if (g_host->isFrameGenActive() && fsr4Ok) {
+        // Marker-cadence fallback (Q1): telemetry pfps can lag; count real frames over a 1 s window.
+        if (g_cap.markerWindowStartMs == 0) g_cap.markerWindowStartMs = now;
+        ++g_cap.markerWindowFrames;
+        const double windowMs = now - g_cap.markerWindowStartMs;
+        const double markerFps = windowMs > 500.0 ? g_cap.markerWindowFrames * 1000.0 / windowMs : 0.0;
+        const bool telemetryOk = rfps > 0 && pfps >= 1.5 * rfps;
+        const bool targetOk = rfps > 0 && pfps >= 0.9 * rfps * g_cap.fgMultiplier;
+        const bool markerOk = rfps > 0 && pfps == 0 && markerFps >= 1.5 * rfps;
+        if (g_host->isFrameGenActive() && fsr4Ok && (telemetryOk || targetOk || markerOk)) {
             g_cap.pendingConfirm = false;
             g_cap.phaseStartMs = nowMs();
             g_cap.dt.clear();  // frames before confirm are neither measured nor carried over
             char d[160];
-            std::snprintf(d, sizeof(d), "phase=%zu confirm_ms=%.0f pfps=%.1f", g_cap.current,
-                          nowMs() - g_cap.pendingSinceMs, pfps);
-            capEvent("phase_start", d);  // Q2: log records confirm time + presented fps at each on-phase
+            std::snprintf(d, sizeof(d), "phase=%zu confirm_ms=%.0f pfps=%.1f rfps=%.1f via=%s", g_cap.current,
+                          nowMs() - g_cap.pendingSinceMs, pfps, rfps,
+                          markerOk ? "marker-cadence" : "pfps");  // card: record which path confirmed
+            capEvent("phase_start", d);
             MessageBeep(MB_OK);
         } else if (now - g_cap.pendingSinceMs >= kFgConfirmTimeoutMs) {
             // Fix A step 4 / Fix B: FG never engaged (or FSR 4 dropped) within the timeout; fault and tear down.
+            // Note: rfps is the *rendered* (simulation) rate and stays live during FG; pfps==0 means
+            // telemetry never reported the engaged state — that is a fault, not a marker-fallback case.
             g_host->log(L"EDPE debug: capture fault, frame generation not confirmed within timeout");
             g_cap.failed = true;
             g_cap.failReason = (g_cap.provider == EDPE_DEBUG_PROVIDER_FSR4 && !g_host->isFsr4Running())
                                    ? "fsr4 provider dropped" : "fg not confirmed";
+        }
+    } else if (g_cap.pendingOff) {
+        // Fix P-B: an off phase does not measure until presentation cadence proves FG disengaged.
+        // pfps <= 1.2 * rfps catches any real FG ratio (>=1.5x at 2x); partial ratios are post-hoc via P-C.
+        const bool offOk = rfps == 0 || pfps <= 1.2 * rfps;
+        if (offOk) {
+            g_cap.pendingOff = false;
+            g_cap.phaseStartMs = nowMs();
+            g_cap.dt.clear();  // frames before off-confirm are neither measured nor carried over
+            char d[160];
+            std::snprintf(d, sizeof(d), "phase=%zu confirm_ms=%.0f pfps=%.1f rfps=%.1f", g_cap.current,
+                          nowMs() - g_cap.pendingSinceMs, pfps, rfps);
+            capEvent("phase_off_confirmed", d);
+            MessageBeep(MB_OK);
+        } else if (now - g_cap.pendingSinceMs >= kFgConfirmTimeoutMs) {
+            // Fix P-B: FG kept presenting after the off-switch — the presenter-latch failure mode.
+            g_host->log(L"EDPE debug: capture fault, FG still presenting after off-switch");
+            g_cap.failed = true;
+            g_cap.failReason = "fg stuck on";
         }
     } else {
         if (g_cap.lastTickMs > 0) g_cap.dt.push_back(now - g_cap.lastTickMs);
@@ -384,6 +428,8 @@ void tickCapture() {
     if (g_cap.pendingConfirm) {
         // Fix A step 5: phaseStartMs is unset while pending; never print a bogus "s left".
         std::snprintf(st, sizeof(st), "capture: confirming FG... (phase %zu/%zu)", g_cap.current + 1, g_cap.phases.size());
+    } else if (g_cap.pendingOff) {
+        std::snprintf(st, sizeof(st), "capture: FG off confirming... (phase %zu/%zu)", g_cap.current + 1, g_cap.phases.size());
     } else {
         std::snprintf(st, sizeof(st), "capture: phase %zu/%zu fg=%s (%.0f s left)", g_cap.current + 1, g_cap.phases.size(),
                       cur.name.c_str(), std::max(0.0, cur.seconds - (now - g_cap.phaseStartMs) / 1000.0));
@@ -401,7 +447,7 @@ void tickCapture() {
         return;
     }
 
-    if (!g_cap.pendingConfirm && now - g_cap.phaseStartMs >= cur.seconds * 1000.0) {
+    if (!g_cap.pendingConfirm && !g_cap.pendingOff && now - g_cap.phaseStartMs >= cur.seconds * 1000.0) {
         capWriteSummaryLine(cur);
         ++g_cap.current;
         if (g_cap.current >= g_cap.phases.size()) {
