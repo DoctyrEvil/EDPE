@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cassert>
 #include "context_census.h"
 #include "crash_logger.h"
 #include "camera_delta.h"
@@ -1726,7 +1727,11 @@ std::atomic<bool> scene_shader_probe_active{false};
 std::atomic<bool> draw_hook_active{false};
 std::atomic<bool> draw_indexed_instanced_hook_active{false};
 std::atomic<bool> draw_instanced_hook_active{false};
-std::atomic<ID3D11Buffer*> scene_map_target{nullptr}; // Weak; valid only for this bind interval.
+std::atomic<ID3D11Buffer*> scene_map_target{nullptr}; // Strong ref (AddRef at install); pins buffer for hot-path ptr compare.
+std::atomic<bool> scene_map_target_valid{false}; // True when scene_map_target holds a desc-verified buffer (validate-at-install memo).
+#ifdef _DEBUG
+std::atomic<long> g_scene_map_ref_count{0}; // Debug-only: census AddRef(+1)/Release(-1); must be 0 at full reset (C3).
+#endif
 struct MappedBufferEntry {
     ID3D11Resource* resource = nullptr;
     void* mapped_ptr = nullptr;
@@ -6793,7 +6798,16 @@ void STDMETHODCALLTYPE observedVSSetConstantBuffers(ID3D11DeviceContext* context
         const unsigned scene_bind = vs_scene_buffer_calls.fetch_add(1, std::memory_order_relaxed) + 1;
         ID3D11Buffer* expected = nullptr;
         if (vs_first_scene_buffer.compare_exchange_strong(expected, buffer, std::memory_order_relaxed)) {
-            scene_map_target.store(buffer, std::memory_order_release);
+            buffer->AddRef();  // census strong ref (I1)
+#ifdef _DEBUG
+            g_scene_map_ref_count.fetch_add(1, std::memory_order_relaxed);
+#endif
+            auto* old = scene_map_target.exchange(buffer, std::memory_order_acq_rel);
+            if (old) old->Release();  // release prior census ref, if any
+#ifdef _DEBUG
+            if (old) g_scene_map_ref_count.fetch_sub(1, std::memory_order_relaxed);
+#endif
+            scene_map_target_valid.store(true, std::memory_order_release);
             if (vs_probe_bind_ordinal.load(std::memory_order_relaxed) == 3)
                 queueConstantBufferSample(context, buffer, desc, 0); // Existing interval-3 diagnostic.
         }
@@ -8347,11 +8361,19 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
 
     // Guard against COM pointer ABA reuse before trusting a cached buffer size or redirecting mapped->pData.
     if (is_scene_cb) {
-        if (verifyBounceBufferDesc(resource, scene_cb_bytes, BounceBufferKind::SceneCb)) {
-            verified_desc = true;
+        if (scene_map_target_valid.load(std::memory_order_acquire)) {
+            verified_desc = true;  // safe: is_scene_cb matched resource to census-pinned target; strong ref holds desc
+        } else if (verifyBounceBufferDesc(resource, scene_cb_bytes, BounceBufferKind::SceneCb)) {
+            verified_desc = true;  // fall back for first-time or post-invalidation maps; next install sets the flag
         } else {
             ID3D11Buffer* expectedTarget = static_cast<ID3D11Buffer*>(target);
-            scene_map_target.compare_exchange_strong(expectedTarget, nullptr, std::memory_order_acq_rel);
+            if (scene_map_target.compare_exchange_strong(expectedTarget, nullptr, std::memory_order_acq_rel)) {
+                expectedTarget->Release();  // release census ref only when we win the clear
+#ifdef _DEBUG
+                g_scene_map_ref_count.fetch_sub(1, std::memory_order_relaxed);
+#endif
+                scene_map_target_valid.store(false, std::memory_order_release);
+            }
             invalidateCachedResource(resource);
             target = nullptr;
             is_scene_cb = false;
@@ -8392,7 +8414,16 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
                     const bool had_target = (target != nullptr);
                     scene_cb_bytes = desc.ByteWidth;
                     s_scene_cb_bytes.store(scene_cb_bytes, std::memory_order_relaxed);
-                    scene_map_target.store(buffer, std::memory_order_release);
+                    buffer->AddRef();  // census strong ref (I2); QI ref dropped at scope end
+#ifdef _DEBUG
+                    g_scene_map_ref_count.fetch_add(1, std::memory_order_relaxed);
+#endif
+                    auto* old_target = scene_map_target.exchange(buffer, std::memory_order_acq_rel);
+                    if (old_target) old_target->Release();  // release prior census ref, if any
+#ifdef _DEBUG
+                    if (old_target) g_scene_map_ref_count.fetch_sub(1, std::memory_order_relaxed);
+#endif
+                    scene_map_target_valid.store(true, std::memory_order_release);
                     if (probe_active) clearTrackedMappedBuffersExcept(buffer);
                     target = buffer;
                     is_scene_cb = true;
@@ -10128,7 +10159,12 @@ void endDrawProbe() {
     EdpeLog(message);
     dumpFirstSceneShader();
     dumpSceneShaders();
+    scene_map_target_valid.store(false, std::memory_order_release);  // clear flag before exchange: reader never sees valid+null
     auto* map_target = scene_map_target.exchange(nullptr, std::memory_order_acq_rel);
+    if (map_target) map_target->Release();  // release census ref at clear (C1)
+#ifdef _DEBUG
+    if (map_target) g_scene_map_ref_count.fetch_sub(1, std::memory_order_relaxed);
+#endif
     scene_mapped_data.store(nullptr, std::memory_order_release);
     const bool map_restored = map_hook_active.load(std::memory_order_acquire);
     const bool unmap_restored = unmap_hook_active.load(std::memory_order_acquire);
@@ -10273,18 +10309,39 @@ void beginVSBufferProbe(ID3D11DeviceContext* context, unsigned bind_ordinal) {
     ID3D11Buffer* initial = nullptr;
     context->VSGetConstantBuffers(1, 1, &initial);
     D3D11_BUFFER_DESC initial_desc{};
+    bool i4_bound = false;
     if (initial) {
         initial->GetDesc(&initial_desc);
-        initial->Release();
+        i4_bound = edpe::isSceneCbByteWidth(initial_desc.ByteWidth) && initial_desc.Usage == D3D11_USAGE_DYNAMIC;
+        if (i4_bound) initial->AddRef();  // census strong ref (I4), before the getter-ref Release below
+#ifdef _DEBUG
+        if (i4_bound) g_scene_map_ref_count.fetch_add(1, std::memory_order_relaxed);
+#endif
+        initial->Release();  // drops the getter's original ref; census ref (L10231) now holds the buffer
     }
-    const bool initial_scene = edpe::isSceneCbByteWidth(initial_desc.ByteWidth) &&
-        initial_desc.Usage == D3D11_USAGE_DYNAMIC;
+    const bool initial_scene = i4_bound;  // same width/usage test as the I4 strong ref above
     if (initial_scene) {
         s_scene_cb_bytes.store(initial_desc.ByteWidth, std::memory_order_relaxed);
     }
     vs_scene_buffer_bound.store(initial_scene, std::memory_order_relaxed);
-    scene_map_target.store(vs_scene_buffer_bound.load(std::memory_order_relaxed)
-        ? initial : nullptr, std::memory_order_release);
+    if (initial && i4_bound) {
+        auto* old = scene_map_target.exchange(initial, std::memory_order_acq_rel);
+        if (old) old->Release();  // release prior census ref, if any
+#ifdef _DEBUG
+        if (old) g_scene_map_ref_count.fetch_sub(1, std::memory_order_relaxed);
+#endif
+        scene_map_target_valid.store(true, std::memory_order_release);
+    } else if (!initial) {
+        // Nothing to store: clear stale target + flag (base stored nullptr here too).
+        auto* old = scene_map_target.exchange(nullptr, std::memory_order_acq_rel);
+        if (old) old->Release();
+#ifdef _DEBUG
+        if (old) g_scene_map_ref_count.fetch_sub(1, std::memory_order_relaxed);
+#endif
+        scene_map_target_valid.store(false, std::memory_order_release);
+    }
+    // unbound + initial: valid buffer, desc mismatch -> no-op (don't store unverified ptr).
+    // Base stored nullptr here, clobbering any prior I1/I2 target; F1 preserves it.
     vs_buffer_probe_active.store(true, std::memory_order_release);
     if (forward != &observedVSSetConstantBuffers &&
         !patchSlot(patched_table, kVSSetConstantBuffers,
@@ -10610,7 +10667,16 @@ void takeCameraDeltaSource(ID3D11DeviceContext* context, unsigned long long fram
     }
     s_scene_cb_bytes.store(desc.ByteWidth, std::memory_order_relaxed);
     if (!scene_map_target.load(std::memory_order_acquire)) {
-        scene_map_target.store(buffer, std::memory_order_release);
+        buffer->AddRef();  // census strong ref (I3); independent of camera_delta_source's ComPtr ref
+#ifdef _DEBUG
+        g_scene_map_ref_count.fetch_add(1, std::memory_order_relaxed);
+#endif
+        auto* old = scene_map_target.exchange(buffer, std::memory_order_acq_rel);
+        if (old) old->Release();  // releases a ref only if concurrent install raced the guard
+#ifdef _DEBUG
+        if (old) g_scene_map_ref_count.fetch_sub(1, std::memory_order_relaxed);
+#endif
+        scene_map_target_valid.store(true, std::memory_order_release);
     }
     camera_delta_source.Attach(buffer);
     camera_delta_source_context = context;
@@ -15769,7 +15835,12 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             if (cur_camera_seen == s_watchdog_last_camera_seen) {
                 if (scene_map_target.load(std::memory_order_relaxed) != nullptr) {
                     if (++s_watchdog_no_camera_frames >= 120) {
-                        scene_map_target.store(nullptr, std::memory_order_release);
+                        scene_map_target_valid.store(false, std::memory_order_release);  // clear flag before exchange
+                        auto* old = scene_map_target.exchange(nullptr, std::memory_order_acq_rel);
+                        if (old) old->Release();  // release census ref at watchdog clear (C2)
+#ifdef _DEBUG
+                        if (old) g_scene_map_ref_count.fetch_sub(1, std::memory_order_relaxed);
+#endif
                         clearRejectedResourceCache();
                         s_watchdog_no_camera_frames = 0;
                     }
@@ -16689,7 +16760,16 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
     s_scene_window_closed_frame.store(~0ull, std::memory_order_release);
     s_last_jitter_active_frame.store(~0ull, std::memory_order_release);
     clearSmoothMotionTracking();
-    scene_map_target.store(nullptr, std::memory_order_release);
+    scene_map_target_valid.store(false, std::memory_order_release);  // clear flag before exchange: reader never sees valid+null
+    {
+        auto* old = scene_map_target.exchange(nullptr, std::memory_order_acq_rel);
+        if (old) old->Release();  // release census ref at full reset (C3)
+#ifdef _DEBUG
+        if (old) g_scene_map_ref_count.fetch_sub(1, std::memory_order_relaxed);
+        assert(g_scene_map_ref_count.load(std::memory_order_relaxed) == 0 &&
+               "census scene_map_target ref count must be zero at full reset");
+#endif
+    }
     scene_mapped_data.store(nullptr, std::memory_order_release);
     s_hud_probe_armed_once.store(false, std::memory_order_release);
     clearTrackedMappedBuffers();
