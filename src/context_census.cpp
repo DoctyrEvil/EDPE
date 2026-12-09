@@ -557,6 +557,8 @@ bool camera_delta_disabled = false; // staging creation failed; log stays off
 bool camera_delta_announced = false;
 edpe::CameraDeltaTracker camera_delta_tracker;
 static edpe::CameraProjection s_camera_previous{};
+static std::atomic<UINT> s_scene_cb_bytes{static_cast<UINT>(edpe::kSceneCbBytesLegacy)};
+static std::atomic<int> s_cb5360_cam_shift{0}; // 0=auto-detect, -1=cam@928/uv@236/pos@960, +1=cam@932/uv@237/pos@964
 static edpe::CameraProjection s_camera_now{};
 static edpe::Vec3 s_last_valid_velocity{0.0f, 0.0f, 0.0f};
 static edpe::Vec3 s_prev_valid_velocity{0.0f, 0.0f, 0.0f};
@@ -768,9 +770,11 @@ inline bool isAuthoritativeMainSceneCamera(const float* words, size_t wordCount,
                                            bool checkStereoProbe = true,
                                            const float* world140 = nullptr,
                                            const float* skybox256 = nullptr) {
-    if (!words || wordCount != 5376 / sizeof(float)) return false;
+    if (!words || !edpe::isSceneCbWordCount(wordCount)) return false;
     if (parsed_camera.scaleX <= 0.0f || parsed_camera.scaleY <= 0.0f) return false;
 
+    const edpe::SceneCbLayout cbLayout =
+        edpe::resolveSceneCbLayout(wordCount, s_cb5360_cam_shift.load(std::memory_order_relaxed));
     const float* skyboxRot12 = skybox256 ? skybox256 : &words[256];
     const bool isCb1Subpass =
         !edpe::cobra_camera::frameWindow().mapModeActive.load(std::memory_order_relaxed) &&
@@ -784,8 +788,8 @@ inline bool isAuthoritativeMainSceneCamera(const float* words, size_t wordCount,
     // 1-5. Main-camera geometry validation (near plane depthB, perspective W,
     // viewport resolution/aspect, camera aspect ratio, rotation chirality/orthonormality):
     if (!edpe::isMainCameraGeometryValid(
-            parsed_camera, proj1080 ? proj1080 : &words[1080],
-            words[1328], words[1329], outW, outH)) {
+            parsed_camera, proj1080 ? proj1080 : &words[cbLayout.projWord],
+            words[cbLayout.vpWidthWord], words[cbLayout.vpHeightWord], outW, outH)) {
         return false;
     }
 
@@ -1559,7 +1563,9 @@ bool s_bloom_stab_has_last_cam = false;
 edpe::CameraProjection s_bloom_stab_prev_cam{};
 bool s_bloom_stab_has_prev_cam = false;
 static Microsoft::WRL::ComPtr<ID3D11Buffer> s_clean_camera_cb;
+static UINT s_clean_camera_cb_bytes = 0;
 static float s_last_clean_cb1_data[1344]{};
+static UINT s_last_clean_cb1_bytes = static_cast<UINT>(edpe::kSceneCbBytesLegacy);
 static bool s_has_clean_cb1_data = false;
 static bool s_clean_camera_cb_dirty = false;
 static unsigned long long s_clean_camera_frame = ~0ull;
@@ -2416,7 +2422,7 @@ enum class HudDrawResult {
 bool isConfirmedShipCockpitHudPair(std::uint64_t vs_hash, std::uint64_t ps_hash) {
     // Ship-cockpit holographic instrumentation whose presence proves an active ship
     // cockpit (as opposed to on-foot suit HUD / menus using kGuiText/kUiWidget).
-    if (vs_hash == 0x81216C77F90DEDD6ull || // Cockpit holo panels (stock lit A2965EC2, EDHM 16F88966, unlit B4786E0A, text 41B9D7B2, icons B357E4E5, radar sweep C610FB6F, AB82734F)
+    if (vs_hash == 0x81216C77F90DEDD6ull || vs_hash == 0x9A80F437CC6C9D3Cull || // Cockpit holo panels (stock lit A2965EC2 / 2A24AB58, EDHM 16F88966, unlit B4786E0A, text 41B9D7B2, icons B357E4E5, radar sweep C610FB6F, AB82734F)
         vs_hash == 0x1989E6D3B405FDE0ull || // Cockpit holo panels (DisableGuiEffects variant PS EAB8A1C95A13FFBE)
         vs_hash == 0x925ACEDA0153AA5Bull || // Planetary / Orbital Cruise shadowless holo panels (kUiVsHoloNoShadow)
         vs_hash == 0xDF3503CD07F9B10Cull || // Radar disc & stalks hologram family (kHoloFamiliesTake)
@@ -2428,10 +2434,13 @@ bool isConfirmedShipCockpitHudPair(std::uint64_t vs_hash, std::uint64_t ps_hash)
         vs_hash == 0xB932058F26B76691ull) { // Radar contact hologram family 4 (kHoloFamiliesTake)
         return true;
     }
-    return (vs_hash == 0x2CECEC3065EF0D4Aull && ps_hash == 0xA4D03619D631B186ull) || // Cockpit HUD stencil setup & frosted panel backdrops (A4D03619; color draws pass through to Cobra HDR scene)
+    return ((vs_hash == 0x2CECEC3065EF0D4Aull && ps_hash == 0xA4D03619D631B186ull) ||
+            (vs_hash == 0x0465548F9DE478A3ull && ps_hash == 0x59A23EE4E4F29063ull)) || // Cockpit HUD stencil setup & frosted panel backdrops (A4D03619 / 59A23EE4; color draws pass through to Cobra HDR scene)
            (vs_hash == 0xF8D8A92E96419901ull && ps_hash == 0x16196F69ADE35E77ull) || // Hologram icon core (kHoloFamiliesTake)
-           (vs_hash == 0x1989B75BF034ECC3ull && ps_hash == 0xDB79AE788E049DFDull) || // Radar contact triangles & elevation stalks
-           (vs_hash == 0xC7FA0C0F5DD49180ull && ps_hash == 0x6EEF165A350DA30Full) || // Orbit / exclusion lines (kOrbitLines)
+           (vs_hash == 0x1989B75BF034ECC3ull &&
+            (ps_hash == 0xDB79AE788E049DFDull || ps_hash == 0x0082491602416C98ull)) || // Radar contact triangles & elevation stalks
+           ((vs_hash == 0xC7FA0C0F5DD49180ull || vs_hash == 0x922068CF3AB866A7ull) &&
+            ps_hash == 0x6EEF165A350DA30Full) || // Orbit / exclusion lines (kOrbitLines)
            (vs_hash == 0xA47A3315FFF5E2E4ull && ps_hash == 0x869FFF43E875906Eull) || // Supercruise speed/distance bars (kSupercruiseBars)
            (vs_hash == 0x27CC03C6B975C020ull && ps_hash == 0xE477BE9350D37DBBull) || // Cockpit 3D curved holo panel (parallax, stencil 0x04)
            (vs_hash == 0x320587120A79EEC0ull && ps_hash == 0x5BEB7F1695E118C3ull);   // Cockpit HUD panel overlay (stencil == 0x04)
@@ -2443,50 +2452,55 @@ bool isPrimaryCockpitHudShaderPair(std::uint64_t vs_hash, std::uint64_t ps_hash)
     if (isConfirmedShipCockpitHudPair(vs_hash, ps_hash)) {
         return true;
     }
-    if (vs_hash == 0xE508648660A352B2ull || // HUD sprite & target/distance/planetary label composite (kHudSprite, PS 499044B497EE6B2C / 63ABD86359B57D01)
-        vs_hash == 0x5DA53D8B0133341Eull) { // Target direction indicator quad (kTargetIndicator)
+    if (vs_hash == 0xE508648660A352B2ull || vs_hash == 0x1A6EE8FA9FE4F7B6ull || // HUD sprite & target/distance/planetary label composite (kHudSprite, PS 499044B497EE6B2C / 63ABD86359B57D01)
+        vs_hash == 0x5DA53D8B0133341Eull || vs_hash == 0x78851FEC3D9213EDull) { // Target direction indicator quad (kTargetIndicator)
         return true;
     }
     return (vs_hash == 0x1012E00B3CB44469ull && ps_hash == 0x666EF0C4C616F67Eull) || // HDR UI glyph atlas text / SRV turret HUD (kGuiText)
            (vs_hash == 0xA3E5D3FCBC1165F8ull && ps_hash == 0x019E81F4EECFB371ull) || // HDR UI BC7 icon pages / SRV turret HUD (kGuiIcons)
            (vs_hash == 0x1E8D013722FE71B8ull && ps_hash == 0x3D62E1CE0B0ECDF6ull) || // HDR UI solid/gradient widget primitives (kUiWidget)
-           (vs_hash == 0x12382D2EA45E9632ull && ps_hash == 0x855C469156AB997Full) || // Galaxy/System Map & Orrery canvas (kMapCanvas)
-           (vs_hash == 0xC31238331D8AC3D4ull &&                                      // Galaxy/System Map & Orrery sprites (kMapSprite)
+           ((vs_hash == 0x12382D2EA45E9632ull || vs_hash == 0xF576B509683F05FCull) &&
+            ps_hash == 0x855C469156AB997Full) || // Galaxy/System Map & Orrery canvas (kMapCanvas)
+           ((vs_hash == 0xC31238331D8AC3D4ull || vs_hash == 0x9B1195D037242B7Aull) && // Galaxy/System Map & Orrery sprites (kMapSprite)
             (ps_hash == 0xBD0FEB3276C8B2D7ull || ps_hash == 0x539A4858CE3A3477ull || ps_hash == 0x964221955A9E77E7ull));
 }
 
 bool isHudShaderPair(std::uint64_t vs_hash, std::uint64_t ps_hash) {
     // Verified Cockpit HUD & HDR UI shader families.
     // Explicitly excludes non-HUD Pass 35 & pre-atmosphere world shaders:
-    // - 0xD1281DF454A153AD / 0x97DBC87FCAA429C4 (sun corona & radar glow; taking it pulls the real sun over the cockpit)
-    // - 0xB12F7A618E1BDE98 & non-hologram 0x5559BD94B6852E83 PS variants (planetary rings & on-foot 3D world shaders)
+    // - 0xD1281DF454A153AD (4.5+: 0x1F148B1E2B0E3584) / 0x97DBC87FCAA429C4 (sun corona & radar glow; taking it pulls the real sun over the cockpit)
+    // - 0xB12F7A618E1BDE98 & non-hologram 0x5559BD94B6852E83 (4.5+: 0x8F0406C30FE7F2DC) PS variants (planetary rings & on-foot 3D world shaders)
     // - 0x71DD8B8B09060A81 / 0x2D037A047171BF3B (world-space brackets)
-    // - 0xB018D143700AB803 / 0x258B95AC99520C1F (null-output depth/stencil quad)
-    // - 0x4EF6DDB075A927FA (main menu hangar / loading screen quad)
+    // - 0xB018D143700AB803 (4.5+: 0x96E5335E27592314) / 0x258B95AC99520C1F (null-output depth/stencil quad)
+    // - 0x4EF6DDB075A927FA (4.5+: 0xE262B84818F23EF6) (main menu hangar / loading screen quad)
     if (isPrimaryCockpitHudShaderPair(vs_hash, ps_hash)) {
         return true;
     }
     return vs_hash == 0xB7790CBFC6554097ull || // Flight HUD vector lines, altimeter ladder & pitch ladder (PS 8DEF46452FA459F5 / EDHM B1CA8D8EEF7C886D)
-           (vs_hash == 0x5559BD94B6852E83ull &&
-            (ps_hash == 0xEA02FAC2BD6C643Cull || ps_hash == 0xE95634B0F61D218Full)) || // Target & Own-Ship 3D schematic hologram billboards (cockpit-gated)
-           (vs_hash == 0x9BFC7FD232328391ull && ps_hash == 0xDBF1725726018F52ull) || // Supercruise space dust particles (kSpaceDust)
+           ((vs_hash == 0x5559BD94B6852E83ull &&
+             (ps_hash == 0xEA02FAC2BD6C643Cull || ps_hash == 0xE95634B0F61D218Full)) ||
+            (vs_hash == 0x8F0406C30FE7F2DCull &&
+             (ps_hash == 0xF98A4172A82672DDull || ps_hash == 0xE6E29EE4A860F7BEull))) || // Target & Own-Ship 3D schematic hologram billboards (cockpit-gated)
+           ((vs_hash == 0x9BFC7FD232328391ull || vs_hash == 0x72A645B0F8726E57ull) &&
+            ps_hash == 0xDBF1725726018F52ull) || // Supercruise space dust particles (kSpaceDust)
            (vs_hash == 0xE904D334BC8B11EAull && ps_hash == 0x095030F27D2C362Aull);   // Normal-space dust particles (kNormalSpaceDust)
 }
 
 bool isGlassShaderPair(std::uint64_t vs_hash, std::uint64_t ps_hash) {
-    return (vs_hash == 0xF512712C40D93C12ull &&
+    return ((vs_hash == 0xF512712C40D93C12ull || vs_hash == 0x546345D9FD8EFEC5ull) &&
             (ps_hash == 0x4A71EB0D34E9F2EFull || ps_hash == 0xAFED1D4B087E18A9ull)) ||
-           (vs_hash == 0x8C091FFD08644E02ull && ps_hash == 0x70F56E2EB7032E1Aull);
+           ((vs_hash == 0x8C091FFD08644E02ull || vs_hash == 0x9B5E70DC18A70C28ull) &&
+            ps_hash == 0x70F56E2EB7032E1Aull);
 }
 
 static inline bool isCandidateHudGlassOrStencilVs(std::uint64_t vs_hash) {
     switch (vs_hash) {
     // isPrimaryCockpitHudShaderPair
-    case 0x81216C77F90DEDD6ull:
+    case 0x81216C77F90DEDD6ull: case 0x9A80F437CC6C9D3Cull:
     case 0x1989E6D3B405FDE0ull:
     case 0x925ACEDA0153AA5Bull:
-    case 0xE508648660A352B2ull:
-    case 0x5DA53D8B0133341Eull:
+    case 0xE508648660A352B2ull: case 0x1A6EE8FA9FE4F7B6ull:
+    case 0x5DA53D8B0133341Eull: case 0x78851FEC3D9213EDull:
     case 0xDF3503CD07F9B10Cull:
     case 0x5453D19B6D362364ull:
     case 0x44DDCDEBAEA137D8ull:
@@ -2494,10 +2508,10 @@ static inline bool isCandidateHudGlassOrStencilVs(std::uint64_t vs_hash) {
     case 0x9B34C331902DC1EDull:
     case 0x9611A454527F7FEBull:
     case 0xB932058F26B76691ull:
-    case 0x2CECEC3065EF0D4Aull:
+    case 0x2CECEC3065EF0D4Aull: case 0x0465548F9DE478A3ull:
     case 0xF8D8A92E96419901ull:
     case 0x1989B75BF034ECC3ull:
-    case 0xC7FA0C0F5DD49180ull:
+    case 0xC7FA0C0F5DD49180ull: case 0x922068CF3AB866A7ull:
     case 0xA47A3315FFF5E2E4ull:
     case 0xCC5404AECB474CECull:
     case 0x27CC03C6B975C020ull:
@@ -2505,16 +2519,16 @@ static inline bool isCandidateHudGlassOrStencilVs(std::uint64_t vs_hash) {
     case 0x1012E00B3CB44469ull:
     case 0xA3E5D3FCBC1165F8ull:
     case 0x1E8D013722FE71B8ull:
-    case 0x12382D2EA45E9632ull:
-    case 0xC31238331D8AC3D4ull:
+    case 0x12382D2EA45E9632ull: case 0xF576B509683F05FCull:
+    case 0xC31238331D8AC3D4ull: case 0x9B1195D037242B7Aull:
     // isHudShaderPair extra VS
     case 0xB7790CBFC6554097ull:
-    case 0x5559BD94B6852E83ull:
-    case 0x9BFC7FD232328391ull:
+    case 0x5559BD94B6852E83ull: case 0x8F0406C30FE7F2DCull:
+    case 0x9BFC7FD232328391ull: case 0x72A645B0F8726E57ull:
     case 0xE904D334BC8B11EAull:
     // isGlassShaderPair
-    case 0xF512712C40D93C12ull:
-    case 0x8C091FFD08644E02ull:
+    case 0xF512712C40D93C12ull: case 0x546345D9FD8EFEC5ull:
+    case 0x8C091FFD08644E02ull: case 0x9B5E70DC18A70C28ull:
         return true;
     default:
         return false;
@@ -2611,6 +2625,7 @@ void ps_s7(VSOut pin) { if ((loadStencilAt(pin.uv) & 0x80u) == 0u) discard; }
 
 static void resetHudMaskResources(ID3D11Device* newDevice = nullptr) {
     s_clean_camera_cb.Reset();
+    s_clean_camera_cb_bytes = 0;
     s_has_clean_cb1_data = false;
     s_clean_camera_cb_dirty = false;
     s_clean_camera_frame = ~0ull;
@@ -3558,7 +3573,9 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
     const bool needVpScale = (std::fabs(scaleX - 1.0f) > 1e-4f || std::fabs(scaleY - 1.0f) > 1e-4f);
 
     // Substitute s_clean_camera_cb ONLY when orig_cb1 is the buffer into which observedUnmap injected jitter.
-    const bool isHoloBillboard = (s_current_hud_vs_hash == 0x5559BD94B6852E83ull);
+    const bool isHoloBillboard =
+        (s_current_hud_vs_hash == 0x5559BD94B6852E83ull ||
+         s_current_hud_vs_hash == 0x8F0406C30FE7F2DCull);
     const bool isSupercruiseBars = (s_current_hud_vs_hash == 0xA47A3315FFF5E2E4ull &&
                                     s_current_hud_ps_hash == 0x869FFF43E875906Eull);
     Microsoft::WRL::ComPtr<ID3D11Buffer> orig_cb1;
@@ -3586,16 +3603,23 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
             cb1_is_jittered = (orig_cb1 && jitteredRes && orig_cb1.Get() == jitteredRes &&
                                s_jitter_injected_frame == motion_color_frame && ContextCensusIsJitterActive());
             if (cb1_is_jittered && s_has_clean_cb1_data && s_clean_camera_frame == motion_color_frame) {
-                if (!s_clean_camera_cb) {
+                const UINT cleanBytes = edpe::isSceneCbByteWidth(s_last_clean_cb1_bytes)
+                    ? s_last_clean_cb1_bytes
+                    : s_scene_cb_bytes.load(std::memory_order_relaxed);
+                if (!s_clean_camera_cb || s_clean_camera_cb_bytes != cleanBytes) {
+                    s_clean_camera_cb.Reset();
+                    s_clean_camera_cb_bytes = 0;
                     Microsoft::WRL::ComPtr<ID3D11Device> dev;
                     context->GetDevice(&dev);
                     if (dev) {
                         D3D11_BUFFER_DESC cbd{};
-                        cbd.ByteWidth = 5376;
+                        cbd.ByteWidth = cleanBytes;
                         cbd.Usage = D3D11_USAGE_DYNAMIC;
                         cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
                         cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-                        dev->CreateBuffer(&cbd, nullptr, &s_clean_camera_cb);
+                        if (SUCCEEDED(dev->CreateBuffer(&cbd, nullptr, &s_clean_camera_cb))) {
+                            s_clean_camera_cb_bytes = cleanBytes;
+                        }
                         s_clean_camera_cb_dirty = true;
                     }
                 }
@@ -3605,7 +3629,7 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
                     if (map_fn && unmap_fn) {
                         D3D11_MAPPED_SUBRESOURCE mapped{};
                         if (SUCCEEDED(map_fn(context, s_clean_camera_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-                            std::memcpy(mapped.pData, s_last_clean_cb1_data, 5376);
+                            std::memcpy(mapped.pData, s_last_clean_cb1_data, cleanBytes);
                             unmap_fn(context, s_clean_camera_cb.Get(), 0);
                             s_clean_camera_cb_dirty = false;
                         }
@@ -3748,7 +3772,9 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
 
     const bool isFrostedBackdrop =
         (s_current_hud_ps_hash == 0xA4D03619D631B186ull) ||
+        (s_current_hud_ps_hash == 0x59A23EE4E4F29063ull) ||
         (s_current_hud_ps_hash == 0x0146ABCC53240479ull) ||
+        (s_current_hud_ps_hash == 0x72B92CF7CB0182D0ull) ||
         getFastBoundPsFrostedBackdrop(context);
     if (isFrostedBackdrop || isDarkenBlend) {
         // Frosted-glass HUD backdrops (sampling 320x180 blurred HDR scene t0 via SV_Position * cb1[332].zw)
@@ -3838,7 +3864,9 @@ HudReplayResult replayHudDraw(ID3D11DeviceContext* context, char kind, UINT coun
     const float sceneJy = (s_jitter_injected_frame == motion_color_frame && ContextCensusIsJitterActive())
         ? s_injected_jitter.pixelY : 0.0f;
     bool holoRemapped = false;
-    if (isHoloBillboard || s_current_hud_ps_hash == 0x0146ABCC53240479ull) {
+    if (isHoloBillboard ||
+        s_current_hud_ps_hash == 0x0146ABCC53240479ull ||
+        s_current_hud_ps_hash == 0x72B92CF7CB0182D0ull) {
         holoRemapped = edpe::UiLayer::instance().beginHoloRemap(
             context, s_current_hud_ps_hash, srcW, srcH, sceneJx, sceneJy, s_last_cb1_row120_z);
     }
@@ -4041,9 +4069,10 @@ HudDrawResult observeHudDrawImpl(ID3D11DeviceContext* context, char kind, UINT i
 
     if (!s_hud_mask_active_pass && !motion_pair_active) {
         const std::uint64_t vs = getFastBoundVsHash(context);
-        if (vs == 0x5559BD94B6852E83ull) {
+        if (vs == 0x5559BD94B6852E83ull || vs == 0x8F0406C30FE7F2DCull) {
             const std::uint64_t ps = getFastBoundPsHash(context);
-            if (ps == 0xEA02FAC2BD6C643Cull || ps == 0xE95634B0F61D218Full) {
+            if (ps == 0xEA02FAC2BD6C643Cull || ps == 0xE95634B0F61D218Full ||
+                ps == 0xF98A4172A82672DDull || ps == 0xE6E29EE4A860F7BEull) {
                 return HudDrawResult::HoloMotionMask;
             }
         }
@@ -4115,9 +4144,9 @@ HudDrawResult observeHudDrawImpl(ID3D11DeviceContext* context, char kind, UINT i
         else ++hud_shader_sample_overflow;
         if (hud_first_match_seen) {
             const bool world_candidate =
-                (vs_hash == 0x9AEC596A2B036EA6ull &&
-                 ps_hash == 0x3789CA2062E196FBull) ||
-                (vs_hash == 0x025B4B9FF54622EDull &&
+                ((vs_hash == 0x9AEC596A2B036EA6ull && ps_hash == 0x3789CA2062E196FBull) ||
+                 (vs_hash == 0x479789D0AA4876DFull && ps_hash == 0xA80A924286B9BEB2ull)) ||
+                ((vs_hash == 0x025B4B9FF54622EDull || vs_hash == 0xD82FF0374080640Dull) &&
                  ps_hash == 0xC5A5C7E8216CB9AFull) ||
                 (vs_hash == 0x3D05E7CF11AC9BEEull &&
                  ps_hash == 0x912477AEF6958379ull);
@@ -4131,7 +4160,9 @@ HudDrawResult observeHudDrawImpl(ID3D11DeviceContext* context, char kind, UINT i
         }
     }
 
-    if (s_hud_depth_stencil_seeded && vs_hash == 0x2CECEC3065EF0D4Aull && !s_hud_mask_active_pass) {
+    if (s_hud_depth_stencil_seeded &&
+        (vs_hash == 0x2CECEC3065EF0D4Aull || vs_hash == 0x0465548F9DE478A3ull) &&
+        !s_hud_mask_active_pass) {
         // Stencil writer (2CECEC30, stencil 0x04) modifies scene stencil mid-pass when HUD replay is inactive.
         s_hud_depth_stencil_seeded = false;
     }
@@ -5458,9 +5489,11 @@ bool observePostHudDrawAndTonemap(ID3D11DeviceContext* context, char kind, UINT 
         shadersFetched = true;
         const bool isModalOrEscMenuDraw =
             ((vs_hash == 0xC4B4B334B26E81A9ull && ps_hash == 0x0146ABCC53240479ull) ||
-             (vs_hash == 0xA888D51024D9798Eull && ps_hash == 0x015EF9349EC097E8ull && count >= 300) ||
+             (vs_hash == 0xB232077D472397FDull && ps_hash == 0x72B92CF7CB0182D0ull) ||
+             ((vs_hash == 0xA888D51024D9798Eull || vs_hash == 0xF8B8F9BD03EE64A5ull) &&
+              ps_hash == 0x015EF9349EC097E8ull && count >= 300) ||
              (vs_hash == 0x5DAD41AA66757CE3ull && ps_hash == 0x25D5F73A4616093Bull) ||
-             (vs_hash == 0x4EF6DDB075A927FAull));
+             (vs_hash == 0x4EF6DDB075A927FAull || vs_hash == 0xE262B84818F23EF6ull));
         if (isModalOrEscMenuDraw) {
             s_pause_menu_seen_frame = current_frame;
         }
@@ -6772,9 +6805,10 @@ void STDMETHODCALLTYPE observedVSSetConstantBuffers(ID3D11DeviceContext* context
     ID3D11Buffer* buffer = effective_buffers ? effective_buffers[1 - start] : nullptr;
     D3D11_BUFFER_DESC desc{};
     if (buffer) buffer->GetDesc(&desc);
-    const bool scene = desc.ByteWidth == 5376 && desc.Usage == D3D11_USAGE_DYNAMIC;
+    const bool scene = edpe::isSceneCbByteWidth(desc.ByteWidth) && desc.Usage == D3D11_USAGE_DYNAMIC;
     vs_scene_buffer_bound.store(scene, std::memory_order_relaxed);
     if (scene) {
+        s_scene_cb_bytes.store(desc.ByteWidth, std::memory_order_relaxed);
         const unsigned scene_bind = vs_scene_buffer_calls.fetch_add(1, std::memory_order_relaxed) + 1;
         ID3D11Buffer* expected = nullptr;
         if (vs_first_scene_buffer.compare_exchange_strong(expected, buffer, std::memory_order_relaxed)) {
@@ -7249,6 +7283,10 @@ static bool tryBlockBuiltinAntiAliasingDraw(ID3D11DeviceContext* context,
     if (!edpe::UpscalerManager::instance().isReconstructionActive()) {
         return false;
     }
+    // Fail-open: never strip the game's built-in FXAA/MLAA/SMAA if EDPE has no valid camera.
+    if (!s_has_staged_camera && s_camera_now.scaleX <= 0.0f) {
+        return false;
+    }
     const auto cur = last_present_frame.load(std::memory_order_relaxed);
     if (s_hdr_slot0_seen_frame != cur) {
         return false;
@@ -7411,14 +7449,18 @@ void STDMETHODCALLTYPE observedDrawInstanced(ID3D11DeviceContext* context,
                     ID3D11Resource* jitRes = s_jittered_cb1_buffer.load(std::memory_order_acquire);
                     flareCb1Jit = (flareOrigCb1 && jitRes && flareOrigCb1.Get() == jitRes &&
                                    s_jitter_injected_frame == motion_color_frame);
-                    if (flareCb1Jit && s_has_clean_cb1_data && s_clean_camera_frame == motion_color_frame && s_clean_camera_cb) {
+                    const UINT flareCleanBytes = edpe::isSceneCbByteWidth(s_last_clean_cb1_bytes)
+                        ? s_last_clean_cb1_bytes
+                        : s_scene_cb_bytes.load(std::memory_order_relaxed);
+                    if (flareCb1Jit && s_has_clean_cb1_data && s_clean_camera_frame == motion_color_frame &&
+                        s_clean_camera_cb && s_clean_camera_cb_bytes == flareCleanBytes) {
                         if (s_clean_camera_cb_dirty) {
                             const auto map_fn = resolveOriginalMap(context);
                             const auto unmap_fn = resolveOriginalUnmap(context);
                             if (map_fn && unmap_fn) {
                                 D3D11_MAPPED_SUBRESOURCE mapped{};
                                 if (SUCCEEDED(map_fn(context, s_clean_camera_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-                                    std::memcpy(mapped.pData, s_last_clean_cb1_data, 5376);
+                                    std::memcpy(mapped.pData, s_last_clean_cb1_data, flareCleanBytes);
                                     unmap_fn(context, s_clean_camera_cb.Get(), 0);
                                     s_clean_camera_cb_dirty = false;
                                 }
@@ -8317,13 +8359,14 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
         !vs_buffer_probe_active.load(std::memory_order_relaxed)) {
         return result;
     }
+    UINT scene_cb_bytes = s_scene_cb_bytes.load(std::memory_order_relaxed);
     UINT dot_cb_bytes = (is_scene_cb || !jitterActive) ? 0u : getCachedDotCbByteWidth(resource);
     UINT pool_bytes = (is_scene_cb || dot_cb_bytes > 0 || !stationMotionWanted) ? 0u : getCachedInstancePoolByteWidth(resource);
     bool verified_desc = false;
 
     // Guard against COM pointer ABA reuse before trusting a cached buffer size or redirecting mapped->pData.
     if (is_scene_cb) {
-        if (verifyBounceBufferDesc(resource, 5376u, BounceBufferKind::SceneCb)) {
+        if (verifyBounceBufferDesc(resource, scene_cb_bytes, BounceBufferKind::SceneCb)) {
             verified_desc = true;
         } else {
             ID3D11Buffer* expectedTarget = static_cast<ID3D11Buffer*>(target);
@@ -8363,9 +8406,11 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
                     reinterpret_cast<void**>(&buffer)))) {
                 D3D11_BUFFER_DESC desc{};
                 buffer->GetDesc(&desc);
-                if (desc.ByteWidth == 5376 && desc.Usage == D3D11_USAGE_DYNAMIC &&
+                if (edpe::isSceneCbByteWidth(desc.ByteWidth) && desc.Usage == D3D11_USAGE_DYNAMIC &&
                     (desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)) {
                     const bool had_target = (target != nullptr);
+                    scene_cb_bytes = desc.ByteWidth;
+                    s_scene_cb_bytes.store(scene_cb_bytes, std::memory_order_relaxed);
                     scene_map_target.store(buffer, std::memory_order_release);
                     if (probe_active) clearTrackedMappedBuffersExcept(buffer);
                     target = buffer;
@@ -8373,7 +8418,9 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
                     verified_desc = true;
                     if (!had_target && !scene_maps_before_bind.load(std::memory_order_relaxed)) {
                         scene_maps_before_bind.fetch_add(1, std::memory_order_relaxed);
-                        EdpeLog(L"EDPE: scene constant buffer target discovered via Map()");
+                        wchar_t msg[128];
+                        swprintf_s(msg, L"EDPE: scene constant buffer target discovered via Map() (bytes=%u)", scene_cb_bytes);
+                        EdpeLog(msg);
                     }
                 } else if ((isTransposeProjectionCbWidth(desc.ByteWidth) ||
                             (desc.ByteWidth >= 272 && desc.ByteWidth <= 4096)) &&
@@ -8411,11 +8458,11 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
             effectivePtr = s_cb_map_bounce.onMap(
                 reinterpret_cast<uintptr_t>(resource),
                 reinterpret_cast<uintptr_t>(context),
-                mapped->pData, 5376u, type == D3D11_MAP_WRITE_DISCARD, cur_frame);
+                mapped->pData, scene_cb_bytes, type == D3D11_MAP_WRITE_DISCARD, cur_frame);
             mapped->pData = effectivePtr;
             logCbMapBounceEvents();
         }
-        trackMappedBuffer(resource, effectivePtr, 5376);
+        trackMappedBuffer(resource, effectivePtr, scene_cb_bytes);
         scene_maps.fetch_add(1, std::memory_order_relaxed);
         scene_mapped_data.store(effectivePtr, std::memory_order_release);
         if (draw_indexed_calls.load(std::memory_order_relaxed) ||
@@ -8491,7 +8538,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
         void* mapped_ptr = popMappedBuffer(resource, &mapped_byte_width);
         if (!mapped_ptr && resource == target) {
             mapped_ptr = scene_mapped_data.exchange(nullptr, std::memory_order_acq_rel);
-            mapped_byte_width = 5376;
+            mapped_byte_width = s_scene_cb_bytes.load(std::memory_order_relaxed);
         }
         if (!mapped_ptr) {
             if (resource == target) {
@@ -8655,28 +8702,46 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         bool dot_modified = false;
                         bool dot_already_upstream = false;
                         edpe::NdcOffset existing_ndc_offset{};
-                        const bool has_existing_dot_ndc =
+                        const UINT dotRenderW = (active_render_width > 0) ? active_render_width : 1280u;
+                        const UINT dotRenderH = (active_render_height > 0) ? active_render_height : 720u;
+                        const float maxSubpixelNdcX = 1.5f / static_cast<float>(dotRenderW);
+                        const float maxSubpixelNdcY = 1.5f / static_cast<float>(dotRenderH);
+                        const bool upstreamRouteActive = isUpstreamJitterRouteActive();
+                        const bool valid_existing_dot_ndc =
                             edpe::estimateEliteTransposeBlockNdcOffset(local_dot16, &existing_ndc_offset) &&
-                            std::isfinite(existing_ndc_offset.x) && std::isfinite(existing_ndc_offset.y) &&
-                            (std::fabs(existing_ndc_offset.x) > 1e-6f || std::fabs(existing_ndc_offset.y) > 1e-6f) &&
-                            std::fabs(existing_ndc_offset.x) <= 0.05f && std::fabs(existing_ndc_offset.y) <= 0.05f;
+                            std::isfinite(existing_ndc_offset.x) && std::isfinite(existing_ndc_offset.y);
+                        const bool has_geometric_non_ortho_ndc =
+                            valid_existing_dot_ndc &&
+                            (std::fabs(existing_ndc_offset.x) > maxSubpixelNdcX ||
+                             std::fabs(existing_ndc_offset.y) > maxSubpixelNdcY);
+                        const bool has_existing_dot_ndc =
+                            valid_existing_dot_ndc &&
+                            !has_geometric_non_ortho_ndc &&
+                            (std::fabs(existing_ndc_offset.x) > 1e-6f || std::fabs(existing_ndc_offset.y) > 1e-6f);
                         const bool deferVpForLargeTranslation =
                             winJitActive && edpe::hasLargeEliteTransposeTranslation(local_dot16);
                         if (deferVpForLargeTranslation) {
-                            if (has_existing_dot_ndc) {
-                                float unjittered_block[16]{};
-                                const edpe::ProjectionJitter unjitter{0.0f, 0.0f, -existing_ndc_offset.x, -existing_ndc_offset.y};
-                                if (edpe::jitterEliteDotProjectionBlock(local_dot16, unjittered_block, unjitter)) {
-                                    std::memcpy(local_dot16, unjittered_block, sizeof(unjittered_block));
-                                    dot_modified = true;
+                            if (has_geometric_non_ortho_ndc && upstreamRouteActive) {
+                                s_dot208_jit_ok = true;
+                                applyMatrixJitterTracking();
+                            } else {
+                                if (has_existing_dot_ndc) {
+                                    float unjittered_block[16]{};
+                                    const edpe::ProjectionJitter unjitter{0.0f, 0.0f, -existing_ndc_offset.x, -existing_ndc_offset.y};
+                                    if (edpe::jitterEliteDotProjectionBlock(local_dot16, unjittered_block, unjitter)) {
+                                        std::memcpy(local_dot16, unjittered_block, sizeof(unjittered_block));
+                                        dot_modified = true;
+                                    }
                                 }
+                                s_dot208_deferred_vp = true;
+                                applyDeferredVpTracking();
                             }
-                            s_dot208_deferred_vp = true;
-                            applyDeferredVpTracking();
                         } else {
-                            if (winJitActive && isUpstreamJitterRouteActive() && has_existing_dot_ndc &&
-                                std::fabs(existing_ndc_offset.x - curDotJit.ndcX) <= 5e-5f &&
-                                std::fabs(existing_ndc_offset.y - curDotJit.ndcY) <= 5e-5f) {
+                            if (winJitActive && upstreamRouteActive &&
+                                (has_geometric_non_ortho_ndc ||
+                                 (has_existing_dot_ndc &&
+                                  std::fabs(existing_ndc_offset.x - curDotJit.ndcX) <= 5e-5f &&
+                                  std::fabs(existing_ndc_offset.y - curDotJit.ndcY) <= 5e-5f))) {
                                 dot_already_upstream = true;
                                 s_dot208_jit_ok = true;
                                 applyMatrixJitterTracking();
@@ -8742,17 +8807,20 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
             }
             return;
         }
-        if (mapped_ptr && mapped_byte_width == 5376) {
+        if (mapped_ptr && edpe::isSceneCbByteWidth(mapped_byte_width)) {
             SubProfScope subProf5376(SubZone::Unmap5376);
             scene_unmaps.fetch_add(1, std::memory_order_relaxed);
             ++s_ustat.total;
+            const size_t cb_word_count = mapped_byte_width / sizeof(float);
+            int camShift5360 = s_cb5360_cam_shift.load(std::memory_order_relaxed);
+            edpe::SceneCbLayout cbLayout = edpe::resolveSceneCbLayout(cb_word_count, camShift5360);
             if (draw_probe_active.load(std::memory_order_relaxed)) {
                 unsigned long long camera = 14695981039346656037ull;
                 unsigned long long projection = camera;
                 const auto* data = static_cast<const unsigned char*>(mapped_ptr);
-                for (size_t i = 932 * 4; i < 944 * 4; ++i)
+                for (size_t i = cbLayout.camWord * sizeof(float); i < (cbLayout.camWord + 12u) * sizeof(float); ++i)
                     camera = (camera ^ data[i]) * 1099511628211ull;
-                for (size_t i = 1080 * 4; i < 1096 * 4; ++i)
+                for (size_t i = cbLayout.projWord * sizeof(float); i < (cbLayout.projWord + 16u) * sizeof(float); ++i)
                     projection = (projection ^ data[i]) * 1099511628211ull;
                 if (scene_hashed_writes.fetch_add(1, std::memory_order_relaxed) == 0) {
                     scene_first_camera_hash.store(camera, std::memory_order_relaxed);
@@ -8790,16 +8858,14 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
             static bool s_cb1_memo_matches_world = false;
             static edpe::CameraProjection s_cb1_memo_cam{};
 
-            alignas(16) float local_cam932[12];
             alignas(16) float local_proj1080[16];
             alignas(16) float local_world140[16];
             alignas(16) float local_skybox256[12];
             alignas(16) float local_origin1100[4];
-            std::memcpy(local_cam932, &mutable_unmap_words[932], sizeof(local_cam932));
-            std::memcpy(local_proj1080, &mutable_unmap_words[1080], sizeof(local_proj1080));
+            std::memcpy(local_proj1080, &mutable_unmap_words[cbLayout.projWord], sizeof(local_proj1080));
             std::memcpy(local_world140, &mutable_unmap_words[140], sizeof(local_world140));
             std::memcpy(local_skybox256, &mutable_unmap_words[256], sizeof(local_skybox256));
-            std::memcpy(local_origin1100, &mutable_unmap_words[1100], sizeof(local_origin1100));
+            std::memcpy(local_origin1100, &mutable_unmap_words[cbLayout.originWord], sizeof(local_origin1100));
             const bool memoSameProj =
                 (s_cb1_memo_frame == cur_frame &&
                  std::memcmp(local_proj1080, s_cb1_memo_proj1080, sizeof(local_proj1080)) == 0);
@@ -8827,7 +8893,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         upstream_cb1_had_jitter = true;
                     } else {
                         std::memcpy(local_proj1080, unjittered_block, sizeof(unjittered_block));
-                        std::memcpy(&mutable_unmap_words[1080], unjittered_block, sizeof(unjittered_block));
+                        std::memcpy(&mutable_unmap_words[cbLayout.projWord], unjittered_block, sizeof(unjittered_block));
                         const float invR0 = mutable_unmap_words[98 * 4 + 0];
                         const float invR5 = mutable_unmap_words[98 * 4 + 5];
                         if (std::isfinite(invR0) && std::isfinite(invR5) &&
@@ -8848,19 +8914,54 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                                 : s_camera_now;
                         if (unjitRefCam.scaleX > 0.1f) {
                             const float expectedUv0 = 2.0f / unjitRefCam.scaleX;
-                            const float uv0 = mutable_unmap_words[237 * 4];
+                            const float uv0 = mutable_unmap_words[cbLayout.uv2ViewWord];
                             if (std::isfinite(uv0) && std::fabs(uv0 - expectedUv0) <= 0.02f * expectedUv0) {
                                 alignas(16) float local_uv2view[16];
-                                std::memcpy(local_uv2view, &mutable_unmap_words[237 * 4], sizeof(local_uv2view));
+                                std::memcpy(local_uv2view, &mutable_unmap_words[cbLayout.uv2ViewWord], sizeof(local_uv2view));
                                 if (edpe::cobra_camera::unjitterRowMajorUvToViewBlock(local_uv2view, unjitRefCam)) {
-                                    mutable_unmap_words[237 * 4 + 3] = local_uv2view[3];
-                                    mutable_unmap_words[237 * 4 + 7] = local_uv2view[7];
+                                    mutable_unmap_words[cbLayout.uv2ViewWord + 3] = local_uv2view[3];
+                                    mutable_unmap_words[cbLayout.uv2ViewWord + 7] = local_uv2view[7];
                                 }
                             }
                         }
                     }
                 }
             }
+            // Auto-detect whether 5360-byte cb1 shifted cam/uv2view/camPos by -1 float4 (928/944/960)
+            // or kept them at legacy offsets (932/948/964) on the first valid camera pass.
+            if (cb_word_count == edpe::kSceneCbWords45 && camShift5360 == 0) {
+                alignas(16) float probe928[12];
+                alignas(16) float probe932[12];
+                std::memcpy(probe928, &mutable_unmap_words[928], sizeof(probe928));
+                std::memcpy(probe932, &mutable_unmap_words[932], sizeof(probe932));
+                edpe::CameraProjection probeCam{};
+                const bool ok928 = edpe::parseEliteCameraBlocks(probe928, local_proj1080, &probeCam, nullptr);
+                const bool ok932 = edpe::parseEliteCameraBlocks(probe932, local_proj1080, &probeCam, nullptr);
+                int detectedShift = 0;
+                if (ok928 && !ok932) {
+                    detectedShift = -1;
+                } else if (ok932 && !ok928) {
+                    detectedShift = 1;
+                } else if (ok928 && ok932) {
+                    const bool pos960 = edpe::hasMatchingEliteCb1CameraPositionAt(mutable_unmap_words, 960u, probe928);
+                    const bool pos964 = edpe::hasMatchingEliteCb1CameraPositionAt(mutable_unmap_words, 964u, probe932);
+                    if (pos960 && !pos964) detectedShift = -1;
+                    else if (pos964 && !pos960) detectedShift = 1;
+                }
+                if (detectedShift != 0) {
+                    camShift5360 = detectedShift;
+                    s_cb5360_cam_shift.store(detectedShift, std::memory_order_release);
+                    cbLayout = edpe::resolveSceneCbLayout(cb_word_count, camShift5360);
+                    wchar_t msg[192];
+                    swprintf_s(msg,
+                        L"EDPE: detected 5360-byte cb1 layout (cam@%zu, uv2view@%zu, camPos@%zu, proj@%zu, origin@%zu, rot@%zu, vp@%zu)",
+                        cbLayout.camWord, cbLayout.uv2ViewWord, cbLayout.camPosWord,
+                        cbLayout.projWord, cbLayout.originWord, cbLayout.rotWord, cbLayout.vpWidthWord);
+                    EdpeLog(msg);
+                }
+            }
+            alignas(16) float local_cam932[12];
+            std::memcpy(local_cam932, &mutable_unmap_words[cbLayout.camWord], sizeof(local_cam932));
             const float* words = mutable_unmap_words;
             int parse_fail_reason = 0;
             const bool memoSameCamProj =
@@ -8878,8 +8979,8 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 parsed_camera = s_cb1_memo_cam;
             } else {
                 parse_ok = edpe::parseEliteCameraWithCb1Fallback(
-                    local_cam932, local_proj1080, words, 5376 / sizeof(float),
-                    &parsed_camera, &parse_fail_reason, local_origin1100);
+                    local_cam932, local_proj1080, words, cb_word_count,
+                    &parsed_camera, &parse_fail_reason, local_origin1100, camShift5360);
                 s_cb1_memo_frame = cur_frame;
                 std::memcpy(s_cb1_memo_cam932, local_cam932, sizeof(local_cam932));
                 std::memcpy(s_cb1_memo_proj1080, local_proj1080, sizeof(local_proj1080));
@@ -8990,7 +9091,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                             }
                             row932ValidPos =
                                 (rowTrace > 2.85) ||
-                                edpe::hasMatchingEliteCb1CameraPosition(words, 5376 / sizeof(float), local_cam932);
+                                edpe::hasMatchingEliteCb1CameraPosition(words, cb_word_count, local_cam932, camShift5360);
                         }
                         float originX = 0.0f, originY = 0.0f, originZ = 0.0f;
                         const bool hasRenderOrigin =
@@ -9112,8 +9213,8 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                     static bool s_cb1_flt_staged_was_teleport = false;
                     const bool hasStagedNow = (s_has_staged_camera && s_staged_camera_frame == cur_frame);
                     const size_t curSubpassCnt = s_scene_subpasses.countForFrame(cur_frame);
-                    const float curVpW = words[1328];
-                    const float curVpH = words[1329];
+                    const float curVpW = words[cbLayout.vpWidthWord];
+                    const float curVpH = words[cbLayout.vpHeightWord];
                     const bool fltHit =
                         (parse_ok && memoSameCamProj &&
                          s_cut_rejection_streak == 0 &&
@@ -9160,7 +9261,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         edpe::matchesAnchorPrediction(parsed_camera, s_anchor_camera, s_last_valid_velocity, anchorDtRatio);
 
                     const bool cb1HasLiveEyePosPre =
-                        edpe::hasMatchingEliteCb1CameraPosition(words, 5376 / sizeof(float), local_cam932);
+                        edpe::hasMatchingEliteCb1CameraPosition(words, cb_word_count, local_cam932, camShift5360);
                     const bool skipOnFootIpdProbe =
                         cb1HasLiveEyePosPre && edpe::cobra_camera::MapFocusPoller::isOnFootActive();
                     const bool probe_vs_anchor = !skipOnFootIpdProbe &&
@@ -9209,7 +9310,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                             !isRearOrAuxiliaryProbe(parsed_camera, s_camera_now, s_last_valid_velocity, dtRatio) &&
                             edpe::cameraRotationTrace(parsed_camera, s_camera_now) > 2.985f &&
                             isAuthoritativeMainSceneCamera(
-                                words, 5376 / sizeof(float), parsed_camera,
+                                words, cb_word_count, parsed_camera,
                                 outW, outH, s_camera_now, s_last_valid_velocity, dtRatio, local_proj1080, false, local_world140, local_skybox256)) {
                             const bool haveProbeFb =
                                 (s_has_probe_fallback_camera && s_probe_fallback_frame == cur_frame);
@@ -9239,19 +9340,19 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         (!is_probe &&
                         ((!hasStagedForFrame &&
                           isAuthoritativeMainSceneCamera(
-                              words, 5376 / sizeof(float), parsed_camera,
+                              words, cb_word_count, parsed_camera,
                               outW, outH, s_camera_now, s_last_valid_velocity, dtRatio, local_proj1080, !allow_fallback_recovery, local_world140, local_skybox256)) ||
                          (hasStagedForFrame &&
                           (isAuthoritativeMainSceneCamera(
-                               words, 5376 / sizeof(float), parsed_camera,
+                               words, cb_word_count, parsed_camera,
                                outW, outH, s_staged_camera, {0.0f, 0.0f, 0.0f}, 1.0f, local_proj1080, true, local_world140, local_skybox256) ||
                            (promote_over_probe &&
                             isAuthoritativeMainSceneCamera(
-                                words, 5376 / sizeof(float), parsed_camera,
+                                words, cb_word_count, parsed_camera,
                                 outW, outH, s_camera_now, s_last_valid_velocity, dtRatio, local_proj1080, true, local_world140, local_skybox256)) ||
                            (!s_staged_from_in_scene && in_main_scene &&
                             isAuthoritativeMainSceneCamera(
-                                words, 5376 / sizeof(float), parsed_camera,
+                                words, cb_word_count, parsed_camera,
                                 outW, outH, s_camera_now, s_last_valid_velocity, dtRatio, local_proj1080, false, local_world140, local_skybox256))))));
 
                     float spCheckDist = 0.0f;
@@ -9681,7 +9782,8 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                                 s_clean_camera_frame != cur_frame &&
                                 (parse_ok || block_cam_ok) &&
                                 std::fabs(parsed_camera.depthB - nearRef->depthB) <= 1e-3f) {
-                                std::memcpy(s_last_clean_cb1_data, words, 5376);
+                                std::memcpy(s_last_clean_cb1_data, words, mapped_byte_width);
+                                s_last_clean_cb1_bytes = mapped_byte_width;
                                 s_has_clean_cb1_data = true;
                                 s_clean_camera_cb_dirty = true;
                                 s_clean_camera_frame = cur_frame;
@@ -9750,8 +9852,9 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                     if (!is_subpass_camera && s_preserve_native_ui.load(std::memory_order_relaxed) &&
                         (s_clean_camera_frame != cur_frame ||
                          (in_main_scene && s_clean_camera_in_scene_frame != cur_frame))) {
-                        std::memcpy(s_last_clean_cb1_data, mutable_words, 5376);
-                        std::memcpy(&s_last_clean_cb1_data[1080], local_proj1080, 16 * sizeof(float));
+                        std::memcpy(s_last_clean_cb1_data, mutable_words, mapped_byte_width);
+                        s_last_clean_cb1_bytes = mapped_byte_width;
+                        std::memcpy(&s_last_clean_cb1_data[cbLayout.projWord], local_proj1080, 16 * sizeof(float));
                         const float invR0 = s_last_clean_cb1_data[98 * 4 + 0];
                         const float invR5 = s_last_clean_cb1_data[98 * 4 + 5];
                         if (std::isfinite(invR0) && std::isfinite(invR5) &&
@@ -9764,7 +9867,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         }
                         if (parsed_camera.scaleX > 0.1f) {
                             edpe::cobra_camera::unjitterRowMajorUvToViewBlock(
-                                &s_last_clean_cb1_data[237 * 4], parsed_camera);
+                                &s_last_clean_cb1_data[cbLayout.uv2ViewWord], parsed_camera);
                         }
                         s_has_clean_cb1_data = true;
                         s_clean_camera_cb_dirty = true;
@@ -9826,7 +9929,8 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                         if (!is_subpass_camera && s_preserve_native_ui.load(std::memory_order_relaxed) &&
                             (s_clean_camera_frame != cur_frame ||
                              (in_main_scene && s_clean_camera_in_scene_frame != cur_frame))) {
-                            std::memcpy(s_last_clean_cb1_data, mutable_words, 5376);
+                            std::memcpy(s_last_clean_cb1_data, mutable_words, mapped_byte_width);
+                            s_last_clean_cb1_bytes = mapped_byte_width;
                             s_has_clean_cb1_data = true;
                             s_clean_camera_cb_dirty = true;
                             s_clean_camera_frame = cur_frame;
@@ -9841,7 +9945,7 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                             s_reference_cb0_blocks_frame = cur_frame;
                         }
 
-                        std::memcpy(&mutable_words[1080], jitteredSrc, 16 * sizeof(float));
+                        std::memcpy(&mutable_words[cbLayout.projWord], jitteredSrc, 16 * sizeof(float));
                         {
                             float dxUv = 0.0f, dyUv = 0.0f;
                             computeUvJitterDelta(jitter, dxUv, dyUv);
@@ -9863,13 +9967,13 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                             }
                             if (parsed_camera.scaleX > 0.1f) {
                                 const float expectedUv0 = 2.0f / parsed_camera.scaleX;
-                                const float uv0 = mutable_words[237 * 4];
+                                const float uv0 = mutable_words[cbLayout.uv2ViewWord];
                                 if (std::isfinite(uv0) && std::fabs(uv0 - expectedUv0) <= 0.02f * expectedUv0) {
                                     alignas(16) float local_uv2view[16];
-                                    std::memcpy(local_uv2view, &mutable_words[237 * 4], sizeof(local_uv2view));
+                                    std::memcpy(local_uv2view, &mutable_unmap_words[cbLayout.uv2ViewWord], sizeof(local_uv2view));
                                     if (edpe::cobra_camera::repairRowMajorUvToViewBlock(local_uv2view, parsed_camera, dxUv, dyUv)) {
-                                        mutable_words[237 * 4 + 3] = local_uv2view[3];
-                                        mutable_words[237 * 4 + 7] = local_uv2view[7];
+                                        mutable_words[cbLayout.uv2ViewWord + 3] = local_uv2view[3];
+                                        mutable_words[cbLayout.uv2ViewWord + 7] = local_uv2view[7];
                                     }
                                 }
                             }
@@ -10192,8 +10296,12 @@ void beginVSBufferProbe(ID3D11DeviceContext* context, unsigned bind_ordinal) {
         initial->GetDesc(&initial_desc);
         initial->Release();
     }
-    vs_scene_buffer_bound.store(initial_desc.ByteWidth == 5376 &&
-        initial_desc.Usage == D3D11_USAGE_DYNAMIC, std::memory_order_relaxed);
+    const bool initial_scene = edpe::isSceneCbByteWidth(initial_desc.ByteWidth) &&
+        initial_desc.Usage == D3D11_USAGE_DYNAMIC;
+    if (initial_scene) {
+        s_scene_cb_bytes.store(initial_desc.ByteWidth, std::memory_order_relaxed);
+    }
+    vs_scene_buffer_bound.store(initial_scene, std::memory_order_relaxed);
     scene_map_target.store(vs_scene_buffer_bound.load(std::memory_order_relaxed)
         ? initial : nullptr, std::memory_order_release);
     vs_buffer_probe_active.store(true, std::memory_order_release);
@@ -10367,14 +10475,22 @@ void pollConstantBufferSamples(ID3D11DeviceContext* context) {
             D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped) : E_FAIL;
         if (SUCCEEDED(result) && mapped.pData) {
             const auto* values = static_cast<const float*>(mapped.pData);
+            D3D11_BUFFER_DESC sample_desc{};
+            sample.buffer->GetDesc(&sample_desc);
+            const size_t sample_bytes = edpe::isSceneCbByteWidth(sample_desc.ByteWidth)
+                ? static_cast<size_t>(sample_desc.ByteWidth)
+                : static_cast<size_t>(s_scene_cb_bytes.load(std::memory_order_relaxed));
+            const size_t sample_words = sample_bytes / sizeof(float);
+            const edpe::SceneCbLayout sampleLayout =
+                edpe::resolveSceneCbLayout(sample_words, s_cb5360_cam_shift.load(std::memory_order_relaxed));
             if (sample.bind == 0 || sample.bind == 51 || sample.bind == 3) {
                 unsigned long long hash = 14695981039346656037ull;
                 unsigned long long camera_hash = 14695981039346656037ull;
                 const auto* bytes = static_cast<const unsigned char*>(mapped.pData);
-                for (size_t i = 0; i < 5376; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
-                for (size_t i = 932 * sizeof(float); i < 944 * sizeof(float); ++i)
+                for (size_t i = 0; i < sample_bytes; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+                for (size_t i = sampleLayout.camWord * sizeof(float); i < (sampleLayout.camWord + 12u) * sizeof(float); ++i)
                     camera_hash = (camera_hash ^ bytes[i]) * 1099511628211ull;
-                for (size_t i = 1080 * sizeof(float); i < 1096 * sizeof(float); ++i)
+                for (size_t i = sampleLayout.projWord * sizeof(float); i < (sampleLayout.projWord + 16u) * sizeof(float); ++i)
                     camera_hash = (camera_hash ^ bytes[i]) * 1099511628211ull;
                 wchar_t message[128];
                 swprintf_s(message, L"EDPE: scene CB hash bind=%u fnv64=%016llX camera64=%016llX",
@@ -10403,28 +10519,30 @@ void pollConstantBufferSamples(ID3D11DeviceContext* context) {
                     used += swprintf_s(words + used, 192 - used, L"%08X", raw[i]);
                 EdpeLog(words);
             } else {
+                const size_t cw = sampleLayout.camWord;
+                const size_t pw = sampleLayout.projWord;
                 wchar_t message[320];
                 swprintf_s(message,
                     L"EDPE: scene CB sample bind=%u projectionZ=(%.9g,%.9g) projection2D=%.9g rows0=(%.6g,%.6g,%.6g,%.6g)",
-                    sample.bind, values[794], values[795], values[1094],
-                    values[932], values[933], values[934], values[935]);
+                    sample.bind, values[794], values[795], values[pw + 14],
+                    values[cw], values[cw + 1], values[cw + 2], values[cw + 3]);
                 EdpeLog(message);
                 swprintf_s(message, L"EDPE: scene CB rows1 bind=%u (%.6g,%.6g,%.6g,%.6g) rows2=(%.6g,%.6g,%.6g,%.6g)",
-                    sample.bind, values[936], values[937], values[938], values[939],
-                    values[940], values[941], values[942], values[943]);
+                    sample.bind, values[cw + 4], values[cw + 5], values[cw + 6], values[cw + 7],
+                    values[cw + 8], values[cw + 9], values[cw + 10], values[cw + 11]);
                 EdpeLog(message);
                 swprintf_s(message,
                     L"EDPE: scene CB 2D xy bind=%u x=(%.9g,%.9g,%.9g,%.9g) y=(%.9g,%.9g,%.9g,%.9g)",
-                    sample.bind, values[1080], values[1081], values[1082], values[1083],
-                    values[1084], values[1085], values[1086], values[1087]);
+                    sample.bind, values[pw], values[pw + 1], values[pw + 2], values[pw + 3],
+                    values[pw + 4], values[pw + 5], values[pw + 6], values[pw + 7]);
                 EdpeLog(message);
                 swprintf_s(message,
                     L"EDPE: scene CB 2D zw bind=%u z=(%.9g,%.9g,%.9g,%.9g) w=(%.9g,%.9g,%.9g,%.9g)",
-                    sample.bind, values[1088], values[1089], values[1090], values[1091],
-                    values[1092], values[1093], values[1094], values[1095]);
+                    sample.bind, values[pw + 8], values[pw + 9], values[pw + 10], values[pw + 11],
+                    values[pw + 12], values[pw + 13], values[pw + 14], values[pw + 15]);
                 EdpeLog(message);
                 edpe::CameraProjection camera{};
-                const bool parsed = edpe::parseEliteCamera(values, 5376 / sizeof(float), &camera);
+                const bool parsed = edpe::parseEliteCamera(values, sample_words, &camera);
                 if (motion_pair_active && parsed &&
                     (sample.bind == kPairFirstSample || sample.bind == kPairSecondSample)) {
                     const unsigned slot = sample.bind - kPairFirstSample;
@@ -10432,16 +10550,16 @@ void pollConstantBufferSamples(ID3D11DeviceContext* context) {
                     motion_camera_frames[slot] = sample.after_present;
                 }
                 edpe::NdcOffset native{};
-                const bool have_native = edpe::estimateEliteBlockNdcOffset(values + 1080, &native);
+                const bool have_native = edpe::estimateEliteBlockNdcOffset(values + pw, &native);
                 swprintf_s(message,
                     L"EDPE: scene camera candidate afterPresent=%llu bind=%u valid=%u scale=(%.9g,%.9g) depthB=%.9g nativeNdc=(%.3g,%.3g) nativeValid=%u",
                     sample.after_present, sample.bind, parsed, camera.scaleX, camera.scaleY, camera.depthB,
                     native.x, native.y, have_native);
                 EdpeLog(message);
-                if (sample.bind == 6) for (size_t offset = 0; offset < 5376 / sizeof(float); offset += 32) {
+                if (sample.bind == 6) for (size_t offset = 0; offset < sample_words; offset += 32) {
                     wchar_t words[320];
                     int used = swprintf_s(words, L"EDPE: scene CB hex %04zu ", offset);
-                    for (size_t i = 0; i < 32; ++i)
+                    for (size_t i = 0; i < 32 && offset + i < sample_words; ++i)
                         used += swprintf_s(words + used, 320 - used, L"%08X",
                             std::bit_cast<unsigned>(values[offset + i]));
                     EdpeLog(words);
@@ -10505,10 +10623,11 @@ void takeCameraDeltaSource(ID3D11DeviceContext* context, unsigned long long fram
     if (!buffer) return;
     D3D11_BUFFER_DESC desc{};
     buffer->GetDesc(&desc);
-    if (desc.ByteWidth != 5376 || desc.Usage != D3D11_USAGE_DYNAMIC) {
+    if (!edpe::isSceneCbByteWidth(desc.ByteWidth) || desc.Usage != D3D11_USAGE_DYNAMIC) {
         buffer->Release();
         return;
     }
+    s_scene_cb_bytes.store(desc.ByteWidth, std::memory_order_relaxed);
     if (!scene_map_target.load(std::memory_order_acquire)) {
         scene_map_target.store(buffer, std::memory_order_release);
     }
@@ -10566,9 +10685,11 @@ void pollCameraDeltaRing(ID3D11DeviceContext* context) {
             D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped) : E_FAIL;
         if (result == DXGI_ERROR_WAS_STILL_DRAWING) return;
         if (SUCCEEDED(result) && mapped.pData) {
+            D3D11_BUFFER_DESC ring_desc{};
+            slot.staging->GetDesc(&ring_desc);
             edpe::CameraProjection camera{};
             const bool parsed = edpe::parseEliteCamera(static_cast<const float*>(mapped.pData),
-                5376 / sizeof(float), &camera);
+                ring_desc.ByteWidth / sizeof(float), &camera);
             ctx->Unmap(slot.staging.Get(), 0);
             logCameraDelta(slot.frame, parsed, camera);
         } else {
@@ -10613,7 +10734,7 @@ void logBoundConstantBuffers(ID3D11DeviceContext* context, size_t depth_index,
             if (stage == 0 && desc.Usage == D3D11_USAGE_DYNAMIC &&
                 ((bind_ordinal == 2 && slot == 2 && desc.ByteWidth == 48) ||
                  ((bind_ordinal == 3 || bind_ordinal == 4 || bind_ordinal == 6) &&
-                  slot == 1 && desc.ByteWidth == 5376)))
+                  slot == 1 && edpe::isSceneCbByteWidth(desc.ByteWidth))))
                 queueConstantBufferSample(context, buffers[slot], desc, bind_ordinal);
             buffers[slot]->Release();
         }
@@ -10629,7 +10750,7 @@ void queueCameraPairSample(ID3D11DeviceContext* context, unsigned sample_label) 
     }
     D3D11_BUFFER_DESC desc{};
     buffer->GetDesc(&desc);
-    if (desc.ByteWidth == 5376 && desc.Usage == D3D11_USAGE_DYNAMIC)
+    if (edpe::isSceneCbByteWidth(desc.ByteWidth) && desc.Usage == D3D11_USAGE_DYNAMIC)
         queueConstantBufferSample(context, buffer, desc, sample_label);
     else
         EdpeLog(L"EDPE: adjacent camera sample unavailable (unexpected buffer)");
