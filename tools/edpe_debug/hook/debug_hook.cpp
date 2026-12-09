@@ -25,7 +25,13 @@ int hostSelectProvider(int provider) {
     auto& m = mgr();
     if (!m.isBackendAvailable(edpe::UpscalerBackend::AmdFsr)) return 0;
     if (m.getBackend() != edpe::UpscalerBackend::AmdFsr) m.setBackend(edpe::UpscalerBackend::AmdFsr);
+#ifdef EDPE_DEBUG_HAS_FSR4
     m.setFsr4Selected(provider == EDPE_DEBUG_PROVIDER_FSR4);
+#else
+    // No FSR4 API in this tree (pre-FSR4 master): FSR3.1.2 is the only AMD provider;
+    // an FSR4 request cannot be honored and must report failure, not pretend success.
+    if (provider == EDPE_DEBUG_PROVIDER_FSR4) return 0;
+#endif
     return 1;
 }
 
@@ -64,18 +70,31 @@ void hostGetState(int* backend, int* mode, int* fsr4Wanted) {
     auto& m = mgr();
     if (backend) *backend = static_cast<int>(m.getBackend());
     if (mode) *mode = static_cast<int>(m.getMode());
+#ifdef EDPE_DEBUG_HAS_FSR4
     if (fsr4Wanted) *fsr4Wanted = m.isFsr4Selected() ? 1 : 0;
+#else
+    if (fsr4Wanted) *fsr4Wanted = 0;  // no FSR4 selection exists in this tree
+#endif
 }
 
 void hostSetState(int backend, int mode, int fsr4Wanted) {
     auto& m = mgr();
+#ifdef EDPE_DEBUG_HAS_FSR4
     m.setFsr4Selected(fsr4Wanted != 0);
+#else
+    (void)fsr4Wanted;  // no FSR4 selection exists in this tree
+#endif
     m.setBackend(static_cast<edpe::UpscalerBackend>(backend));
     m.setMode(static_cast<edpe::UpscaleMode>(mode));
 }
 
+#ifdef EDPE_DEBUG_HAS_FSR4
 int hostIsFsr4Available() { return mgr().isFsr4Available() ? 1 : 0; }
 int hostIsFsr4Running() { return mgr().isFsr4Running() ? 1 : 0; }
+#else
+int hostIsFsr4Available() { return 0; }  // no FSR4 API in this tree
+int hostIsFsr4Running() { return 0; }
+#endif
 int hostHasEvaluated() { return mgr().hasEvaluated() ? 1 : 0; }
 int hostSetFrameGenBackend(int backend) {
     if (backend < 0 || backend > 2) return 0;
@@ -99,9 +118,17 @@ int hostMenuVisible() { return UiMenuVisible() ? 1 : 0; }
 int hostIsFrameGenActive() { return edpe::FgRuntime::instance().telemetry().active ? 1 : 0; }
 void hostDescribeProvider(char* buffer, uint32_t size) {
     if (!buffer || size == 0) return;
+#ifdef EDPE_DEBUG_HAS_FSR4
     snprintf(buffer, size, "%s", mgr().describeAmdProvider().c_str());
+#else
+    snprintf(buffer, size, "%s", "FSR3.1.2");  // only AMD provider in pre-FSR4 trees
+#endif
 }
+#ifdef EDPE_DEBUG_HAS_FSR4
 const wchar_t* hostFsr4UnavailableReason() { return mgr().getFsr4UnavailableReason(); }
+#else
+const wchar_t* hostFsr4UnavailableReason() { return L"FSR4 not built into this EDPE"; }
+#endif
 float hostGpuTimeMs() { return mgr().getBackendGpuTimeMs(mgr().getBackend()); }
 void hostLog(const wchar_t* message) { EdpeLog(message); }
 
@@ -200,7 +227,11 @@ void logTimeline(bool menuVisible) {
     lastFg = fg;
     lastMenu = menu;
 
+#ifdef EDPE_DEBUG_HAS_FSR4
     const std::string provider = mgr().describeAmdProvider();
+#else
+    const std::string provider = "FSR3.1.2";  // only AMD provider in pre-FSR4 trees
+#endif
     SYSTEMTIME st;
     GetLocalTime(&st);
     wchar_t bounce[200]{};

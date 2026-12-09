@@ -10,6 +10,7 @@ it can hide the memory corruption it was written to catch.
 
 Never run this against a branch you intend to push.
 """
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -36,11 +37,18 @@ def edit(rel, pairs):
     text = path.read_bytes().decode("utf-8")
     nl = "\r\n" if "\r\n" in text else "\n"
     text = text.replace("\r\n", "\n")
+    changed = False
     for old, new in pairs:
+        if old == new:  # upstream absorbed this edit; nothing to do
+            continue
+        if text.count(old) == 0 and new in text:  # idempotent: already applied
+            continue
         if text.count(old) != 1:
             sys.exit("anchor count %d (need 1) in %s: %r" % (text.count(old), rel, old[:70]))
         text = text.replace(old, new, 1)
-    path.write_bytes(text.replace("\n", nl).encode("utf-8"))
+        changed = True
+    if changed:
+        path.write_bytes(text.replace("\n", nl).encode("utf-8"))
 
 
 # Two CMake layouts exist across the EDPE branches: master/rehearsal compiles the proxy
@@ -48,14 +56,34 @@ def edit(rel, pairs):
 # EDPE_IMGUI), while feat/FSR4 compiles them straight into the EDPE_DXGI SHARED target
 # (dxgi_proxy.def is its last source, imgui already linked). Pick the edit by layout and
 # fail loudly when neither matches, so a drifted tree never builds without the hook.
+# Layout test = target kind (SHARED proxy), not anchor presence: post-merge master carries
+# BOTH source-list anchors, and the hook must join EDPE_DXGI there, not EDPE_CORE.
 _cml_text = (_cml := tree / "CMakeLists.txt").read_text(encoding="utf-8")
 _hook_srcs = "    src/debug_hook.cpp\n    src/debug_dred.cpp\n"
-if _cml_text.count("    src/version.cpp\n") == 1:
-    edit("CMakeLists.txt", [("    src/version.cpp\n", "    src/version.cpp\n" + _hook_srcs)])
-elif _cml_text.count("    src/dxgi_proxy.def\n") == 1:
-    edit("CMakeLists.txt", [("    src/dxgi_proxy.def\n", _hook_srcs + "    src/dxgi_proxy.def\n")])
+_dxgi_shared = re.search(r"add_library\(\s*EDPE_DXGI\s+SHARED", _cml_text) is not None
+if _dxgi_shared and _cml_text.count("    src/dxgi_proxy.def\n") == 1:
+    if _hook_srcs not in _cml_text:
+        edit("CMakeLists.txt", [("    src/dxgi_proxy.def\n", _hook_srcs + "    src/dxgi_proxy.def\n")])
+elif not _dxgi_shared and _cml_text.count("    src/version.cpp\n") == 1:
+    if _hook_srcs not in _cml_text:
+        edit("CMakeLists.txt", [("    src/version.cpp\n", "    src/version.cpp\n" + _hook_srcs)])
 else:
-    sys.exit("no CMake source-list anchor (version.cpp / dxgi_proxy.def) in CMakeLists.txt")
+    sys.exit("no CMake source-list anchor (EDPE_DXGI SHARED + dxgi_proxy.def / EDPE_CORE version.cpp) in CMakeLists.txt")
+# FSR4 API probe: the hook's AMD-provider introspection compiles against FSR4 methods
+# (setFsr4Selected & co) that only exist on feat/FSR4 and its descendants. Define the gate
+# from the tree itself so pre-FSR4 bases build with honest stubs instead of failing.
+_fsr4_hdr = tree / "src" / "amd_fsr4_engine.h"
+_has_fsr4 = _fsr4_hdr.exists() or "setFsr4Selected" in (tree / "src" / "upscaler_backend.h").read_text(encoding="utf-8")
+_fsr4_def = "EDPE_DEBUG_HAS_FSR4=1" if _has_fsr4 else None
+# Inject the define into whichever proxy target carries the hook sources (SHARED FSR4 layout
+# = EDPE_DXGI, static master layout = EDPE_CORE). No-op when the define is not needed.
+if _fsr4_def:
+    for _t in ("EDPE_DXGI", "EDPE_CORE"):
+        _pat = "target_compile_definitions(%s PRIVATE " % _t
+        if _pat in _cml_text and _fsr4_def not in _cml_text:
+            edit("CMakeLists.txt", [(_pat, _pat + _fsr4_def + " ")])
+            break
+    _cml_text = tree.joinpath("CMakeLists.txt").read_text(encoding="utf-8")  # refresh for later probes
 # debug_hook.cpp includes imgui.h and the proxy target needs EDPE_IMGUI's include dirs.
 # master/rehearsal: EDPE_IMGUI is defined below EDPE_CORE, so add an explicit forward
 # link (idempotent: rehearsal@e04f0f7 already carries the linked line). feat/FSR4: the
@@ -73,12 +101,11 @@ elif _linked not in _cml_text and _dxgi_imgui not in _cml_text:
 edit("src/d3d12_bridge.cpp", [
     ('#include "log.h"\n#include "renderdoc_support.h"\n',
      '#include "debug_dred.h"\n#include "log.h"\n#include "renderdoc_support.h"\n'),
-    ("                const HRESULT dhr = deviceFactory_->CreateDevice(\n",
-     "                EdpeDredEnableForFactory(deviceFactory_.Get());\n"
-     "                const HRESULT dhr = deviceFactory_->CreateDevice(\n"),
-    ("        hr = createDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device12_));\n",
-     "        EdpeDredEnableForSystem(d3d12Module_);\n"
-     "        hr = createDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device12_));\n"),
+    # Legacy pre-f3a4fd3 anchor (deviceFactory_->CreateDevice): removed upstream in f3a4fd3,
+    # which replaced factory device creation with the system createDevice fn-ptr below.
+    ("    hr = createDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device12_));\n",
+     "    EdpeDredEnableForSystem(d3d12Module_);\n"
+     "    hr = createDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device12_));\n"),
     ("    queue_->GetTimestampFrequency(&timestampFrequency_);\n",
      "    queue_->GetTimestampFrequency(&timestampFrequency_);\n"
      "    EdpeDredRegister(device12_.Get(), d3d11Device);\n"),
