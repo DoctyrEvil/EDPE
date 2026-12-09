@@ -16472,6 +16472,27 @@ extern "C" int WINAPI EdpeSceneDepthCandidate() {
     return ContextCensusSceneDepthCandidate();
 }
 
+#ifdef EDPE_TEST_EXPORTS
+// Developer test module / hookbench only (EDPE_BUILD_PROBES): installs the draw hooks that EDPE
+// otherwise installs once it has recognised Elite's scene passes, so out-of-game benchmarks can
+// measure the per-draw path. The hooks stay while reconstruction is active (ContextCensusOnPresent
+// removes them when it is not). Returns TRUE when the hooks are installed.
+extern "C" BOOL WINAPI EdpeBeginDrawHooksForTest() {
+    std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
+    beginHudDrawProbe();
+    hud_draw_probe_active.store(true, std::memory_order_relaxed);
+    return hud_draw_hook_mask != 0 ? TRUE : FALSE;
+}
+
+// Developer test module / hookbench only (EDPE_BUILD_PROBES): sets the texture EDPE treats as the
+// scene depth buffer (normally found by recognising Elite's depth pass), so out-of-game benchmarks
+// reach the weapon-motion capture checks on each draw.
+extern "C" void WINAPI EdpeSetSceneDepthForTest(ID3D11Texture2D* depth) {
+    std::lock_guard<std::recursive_mutex> lock(g_scene_ctx_mutex);
+    scene_depth_source = depth;
+}
+#endif // EDPE_TEST_EXPORTS
+
 extern "C" BOOL WINAPI EdpeRequestBindSequence() {
     return ContextCensusRequestBindSequence();
 }
