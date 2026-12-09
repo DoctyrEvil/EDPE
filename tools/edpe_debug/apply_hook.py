@@ -60,13 +60,17 @@ def edit(rel, pairs):
 # BOTH source-list anchors, and the hook must join EDPE_DXGI there, not EDPE_CORE.
 _cml_text = (_cml := tree / "CMakeLists.txt").read_text(encoding="utf-8")
 _hook_srcs = "    src/debug_hook.cpp\n    src/debug_dred.cpp\n"
+_cml_text = tree.joinpath("CMakeLists.txt").read_text(encoding="utf-8")
+_hook_srcs = "    src/debug_hook.cpp\n    src/debug_dred.cpp\n"
 _dxgi_shared = re.search(r"add_library\(\s*EDPE_DXGI\s+SHARED", _cml_text) is not None
 if _dxgi_shared and _cml_text.count("    src/dxgi_proxy.def\n") == 1:
     if _hook_srcs not in _cml_text:
         edit("CMakeLists.txt", [("    src/dxgi_proxy.def\n", _hook_srcs + "    src/dxgi_proxy.def\n")])
+        _cml_text = tree.joinpath("CMakeLists.txt").read_text(encoding="utf-8")  # hook sources now in the list
 elif not _dxgi_shared and _cml_text.count("    src/version.cpp\n") == 1:
     if _hook_srcs not in _cml_text:
         edit("CMakeLists.txt", [("    src/version.cpp\n", "    src/version.cpp\n" + _hook_srcs)])
+        _cml_text = tree.joinpath("CMakeLists.txt").read_text(encoding="utf-8")  # hook sources now in the list
 else:
     sys.exit("no CMake source-list anchor (EDPE_DXGI SHARED + dxgi_proxy.def / EDPE_CORE version.cpp) in CMakeLists.txt")
 # FSR4 API probe: the hook's AMD-provider introspection compiles against FSR4 methods
@@ -78,12 +82,40 @@ _fsr4_def = "EDPE_DEBUG_HAS_FSR4=1" if _has_fsr4 else None
 # Inject the define into whichever proxy target carries the hook sources (SHARED FSR4 layout
 # = EDPE_DXGI, static master layout = EDPE_CORE). No-op when the define is not needed.
 if _fsr4_def:
+    # Inject into whichever target actually compiles debug_hook.cpp. The define must NOT land
+    # inside an `if(OPTION)` block (e.g. the EDPE_CRASH_TEST guard): then it only compiles
+    # when that option is on, and the hook's FSR4 introspection silently becomes stubs.
+    # Prefer appending to the target's own add_library source list with a generator-free form:
+    # re-declare compile definitions right after the add_library(...) that carries the hook.
+    _hook_target = None
     for _t in ("EDPE_DXGI", "EDPE_CORE"):
-        _pat = "target_compile_definitions(%s PRIVATE " % _t
-        if _pat in _cml_text and _fsr4_def not in _cml_text:
-            edit("CMakeLists.txt", [(_pat, _pat + _fsr4_def + " ")])
+        # non-greedy body: stop at the first ')' that ends the add_library source list
+        _m = re.search(r"add_library\(\s*%s\b([^)]*)\)" % _t, _cml_text)
+        if _m and "debug_hook.cpp" in _m.group(1):
+            _hook_target = _t
             break
+    if _hook_target is None:
+        sys.exit("no target compiles debug_hook.cpp; cannot gate EDPE_DEBUG_HAS_FSR4")
+    if _fsr4_def in _cml_text and re.search(
+            r"target_compile_definitions\(\s*%s\b[^)]*%s[^)]*\)\n" % (_hook_target, re.escape(_fsr4_def)),
+            _cml_text):
+        pass  # already applied by a previous run: skip, do not duplicate the line
+    else:
+        _anchor = re.search(r"(add_library\(\s*%s\b[^)]*\)\n)" % _hook_target, _cml_text)
+        if not _anchor:
+            sys.exit("no add_library anchor for %s" % _hook_target)
+        edit("CMakeLists.txt", [(_anchor.group(1),
+            _anchor.group(1) + "target_compile_definitions(%s PRIVATE %s)\n" % (_hook_target, _fsr4_def))])
     _cml_text = tree.joinpath("CMakeLists.txt").read_text(encoding="utf-8")  # refresh for later probes
+    # Hard verify: the define must be on the hook target OUTSIDE any if() block.
+    _applied = False
+    for _m in re.finditer(r"target_compile_definitions\(\s*%s\b[^)]*%s[^)]*\)" % (_hook_target, re.escape(_fsr4_def)), _cml_text):
+        _before = _cml_text[:_m.start()].splitlines()
+        _depth = sum(1 for l in _before if re.match(r"\s*if\s*\(", l)) - sum(1 for l in _before if re.match(r"\s*endif\s*\(", l))
+        if _depth == 0:
+            _applied = True
+    if not _applied:
+        sys.exit("EDPE_DEBUG_HAS_FSR4 is not at file scope for %s (inside an if block)" % _hook_target)
 # debug_hook.cpp includes imgui.h and the proxy target needs EDPE_IMGUI's include dirs.
 # master/rehearsal: EDPE_IMGUI is defined below EDPE_CORE, so add an explicit forward
 # link (idempotent: rehearsal@e04f0f7 already carries the linked line). feat/FSR4: the
