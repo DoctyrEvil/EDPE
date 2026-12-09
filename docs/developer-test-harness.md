@@ -78,6 +78,7 @@ Set `EDPE_TEST_DIR` if the script also runs from a packaged (MSIX) app, such as 
 - **Backup:** the first deploy copies those files to `<WorkDir>\game-backup\<stamp>`. A second deploy while a test build is in place keeps that backup, so the backup always holds your original files.
 - **`edpe.ini`:** only these keys are set: `[Upscaler] Backend`, `Mode`, `Sharpness`, `[Overlay] EnableProfiler` and `DEV=1`. Every other line stays as it was. `Collect` stores the `edpe.ini` of the run next to its results.
 - **`-ModuleOnly`:** swaps in `dxgi.dll` and `edpe_debug.dll` and rewrites `edpe_debug.ini`, and leaves `edpe.ini` and the backup alone.
+- **`-NoDev`:** clean release deploy. `dxgi.dll` and the SDK runtimes are copied, no debug module is placed, any deployed `edpe_debug.dll` and `edpe_debug.ini` are removed, and `[Overlay] DEV=0` is written so the host hook stays dormant. Cannot be combined with `-ModuleOnly`, `-AutoRun`, `-Capture` or `-DebugKey`. The backup of your originals stays in place until `Restore`.
 - **Elite settings:** EDPE's own `AutoSyncEliteConfig` setting decides whether EDPE edits the game's `Custom.*.fxcfg` for the render scale. The harness does not change that setting. Check it in your `edpe.ini` if you compare runs.
 
 ## Self-test

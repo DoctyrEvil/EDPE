@@ -65,6 +65,11 @@ PresentMon executable for captures. Default: the module's (AMD Software's Presen
 .PARAMETER DebugKey
 Extra edpe_debug.ini [Debug] keys as 'Key=Value', for example 'CaptureSequence=off:20,on:20,off:40' or 'PresentMonPath=D:\tools\PresentMon.exe'.
 
+.PARAMETER NoDev
+Deploy as a clean release: EDPE_DXGI and the SDK runtimes only. The debug module (edpe_debug.dll) is not copied,
+any deployed copy is removed, and [Overlay] DEV=0 is written so the host hook stays dormant. Cannot be combined
+with -ModuleOnly, -AutoRun, -Capture or -DebugKey (those all need the module).
+
 .PARAMETER Forensics
 Apply the extra crash-forensics edits from apply_hook.py (a guard in PerfTracker that logs and recovers from corrupt state).
 Off by default, because it can hide the bug it is meant to find.
@@ -114,6 +119,7 @@ param(
     [string]$PresentMonPath = '',
     [string[]]$DebugKey = @(),
     [switch]$NoBuild,
+    [switch]$NoDev,
     [switch]$ModuleOnly,
     [switch]$Forensics,
     [string]$Scene = ''
@@ -323,8 +329,9 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
     } else {
         'A test build is already deployed: keeping the existing backup.'
     }
+    if ($NoDev -and $alreadyDeployed) { 'Clean release deploy over a test build: the module is removed and DEV=0; the backup of your originals stays in place until Restore.' }
 
-    $files = if ($ModuleOnly) { @('dxgi.dll', 'edpe_debug.dll') } else { $managedFiles | Where-Object { $_ -notin 'edpe.ini', 'edpe_debug.ini' } }
+    $files = if ($ModuleOnly) { @('dxgi.dll', 'edpe_debug.dll') } elseif ($NoDev) { $managedFiles | Where-Object { $_ -notin 'edpe.ini', 'edpe_debug.ini', 'edpe_debug.dll' } } else { $managedFiles | Where-Object { $_ -notin 'edpe.ini', 'edpe_debug.ini' } }
     foreach ($f in $files) {
         $src = Join-Path $archive $f
         if (Test-Path $src) { Copy-Item $src $game -Force }
@@ -343,26 +350,35 @@ function Invoke-Deploy([string]$repo, [string]$sha, [string]$game) {
         Set-IniValue $ini 'Upscaler' 'Sharpness' $Sharpness.ToString('0.00', $inv)
         Set-IniValue $ini 'Overlay' 'EnableProfiler' $(if ($EdpeProfiler) { 1 } else { 0 })
     }
-    Set-IniValue $ini 'Overlay' 'DEV' 1    # dev mode: the hook loads edpe_debug.dll when DEV=1 ([Overlay] first, [General] fallback per config.h)
+    if ($NoDev) { Set-IniValue $ini 'Overlay' 'DEV' 0 } else { Set-IniValue $ini 'Overlay' 'DEV' 1 }    # dev mode: the hook loads edpe_debug.dll when DEV=1 ([Overlay] first, [General] fallback per config.h)
 
     $name = (Get-Content (Join-Path $archive 'build.txt') | Where-Object { $_ -like 'name=*' } | Select-Object -First 1) -replace '^name=', ''
     $build = if ($name -and $name -ne 'undefined') { "$name@$sha" } else { $sha }
-    $debugIni = @("[Debug]", "AutoRun=$(if ($AutoRun) { 1 } else { 0 })", "AutoExit=$(if ($AutoExit) { 1 } else { 0 })",
-        "StartDelay=$StartDelay", "WarmFrames=$Warm", "HoldFrames=$Hold", "RunStress=$(if ($RunStress) { 1 } else { 0 })",
-        "StressFrames=$Stress", "Build=$build")
-    if ($Rounds -gt 0) { $debugIni += "Rounds=$Rounds" }
-    if ($Capture) {
-        $debugIni += "AutoCapture=1"
-        $debugIni += "CaptureProvider=$(if ($CaptureProvider -eq 'FSR31') { 31 } else { 4 })"
+    if (-not $NoDev) {
+        $debugIni = @("[Debug]", "AutoRun=$(if ($AutoRun) { 1 } else { 0 })", "AutoExit=$(if ($AutoExit) { 1 } else { 0 })",
+            "StartDelay=$StartDelay", "WarmFrames=$Warm", "HoldFrames=$Hold", "RunStress=$(if ($RunStress) { 1 } else { 0 })",
+            "StressFrames=$Stress", "Build=$build")
+        if ($Rounds -gt 0) { $debugIni += "Rounds=$Rounds" }
+        if ($Capture) {
+            $debugIni += "AutoCapture=1"
+            $debugIni += "CaptureProvider=$(if ($CaptureProvider -eq 'FSR31') { 31 } else { 4 })"
+        }
+        if ($CaptureSequence) { $debugIni += "CaptureSequence=$CaptureSequence" }
+        if ($PresentMonPath) { $debugIni += "PresentMonPath=$PresentMonPath" }
+        $debugIni += $DebugKey
+        Set-Content (Join-Path $game 'edpe_debug.ini') $debugIni -Encoding ascii
+    } else {
+        # Clean release: remove any module and config a previous dev deploy left behind.
+        Remove-Item (Join-Path $game 'edpe_debug.dll'), (Join-Path $game 'edpe_debug.ini') -Force -ErrorAction SilentlyContinue
     }
-    if ($CaptureSequence) { $debugIni += "CaptureSequence=$CaptureSequence" }
-    if ($PresentMonPath) { $debugIni += "PresentMonPath=$PresentMonPath" }
-    $debugIni += $DebugKey
-    Set-Content (Join-Path $game 'edpe_debug.ini') $debugIni -Encoding ascii
 
-    "Deployed $build to $game"
-    "Backend=$Backend Mode=$Mode Sharpness=$($Sharpness.ToString('0.00', $inv)) AutoRun=$([int]$AutoRun.IsPresent) AutoExit=$([int]$AutoExit.IsPresent)"
-    'Start the game and load a static scene. Menu: F5, then "EDPE Developer Tests". Then run: edpe-test.ps1 Collect'
+    "Deployed $build to $game$(if ($NoDev) { ' (clean release: no debug module, DEV=0)' })"
+    if (-not $NoDev) {
+        "Backend=$Backend Mode=$Mode Sharpness=$($Sharpness.ToString('0.00', $inv)) AutoRun=$([int]$AutoRun.IsPresent) AutoExit=$([int]$AutoExit.IsPresent)"
+        'Start the game and load a static scene. Menu: F5, then "EDPE Developer Tests". Then run: edpe-test.ps1 Collect'
+    } else {
+        'Start the game normally. No test module is deployed.'
+    }
 }
 
 # ---------------------------------------------------------------- collect
@@ -509,6 +525,10 @@ function Show-Status([string]$repo, [string]$game) {
 $repoPath = Resolve-RepoDir
 $work = if ($WorkDir) { $WorkDir } elseif ($env:EDPE_TEST_DIR) { $env:EDPE_TEST_DIR } else { Join-Path $env:LOCALAPPDATA 'edpe-test' }
 if ($Capture -and $AutoRun) { throw '-Capture and -AutoRun both start at StartDelay; pick one.' }
+if ($NoDev) {
+    foreach ($m in @('ModuleOnly', 'AutoRun', 'Capture')) { if ((Get-Variable $m).Value) { throw "-NoDev is a clean release deploy and cannot be combined with -$m." } }
+    if ($DebugKey) { throw '-NoDev writes no edpe_debug.ini; -DebugKey has no effect. Remove it.' }
+}
 $gamePath = Find-GameDir
 
 switch ($Command) {
