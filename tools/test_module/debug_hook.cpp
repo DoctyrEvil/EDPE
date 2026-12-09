@@ -4,8 +4,8 @@
 #include "debug_hook.h"
 #include "debug_dred.h"
 
+#include "context_census.h"
 #include "edpe_debug_api.h"
-#include "cb_map_bounce.h"
 #include "config.h"
 #include "fg_integration.h"
 #include "log.h"
@@ -157,6 +157,10 @@ void tryLoad() {
     std::error_code ec;
     if (!std::filesystem::exists(file, ec)) return;
 
+    // LOAD_WITH_ALTERED_SEARCH_PATH: edpe_debug.dll sits beside dxgi.dll (the game folder), not
+    // on the default search path for a DLL loaded by full path. The flag makes Windows resolve its
+    // imports (imgui, d3d12) from that folder first. Safe because the only DLLs in the game folder
+    // are EDPE's own (dxgi.dll, edpe_debug.dll, the SDK runtimes); nothing else lives there.
     g.dll = LoadLibraryExW(file.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!g.dll) {
         EdpeLog(L"EDPE debug: edpe_debug.dll found but failed to load");
@@ -206,9 +210,8 @@ void tryLoad() {
 
 // Timeline markers for edpe.log, whose own lines carry no time: once a second (and at once when
 // frame generation turns on or off) log local time, frame count, frame generation state and the
-// active AMD provider. The bounce counters come from a process-wide CbMapBounce instance owned
-// here: it never touches the census object, and reset() leaves mode/autoState/lastTripReason at
-// Default (0), which is honest for a marker line.
+// active AMD provider. The bounce counters come from EdpeDebugBounceSummary (context_census.cpp):
+// it reads the process-wide bounce object, so a marker shows whether map-bounce is tripped mid-test.
 void logTimeline(bool menuVisible) {
     static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
     static LARGE_INTEGER last{};
@@ -233,13 +236,14 @@ void logTimeline(bool menuVisible) {
 #else
     const std::string provider = "FSR3.1.2";  // only AMD provider in pre-FSR4 trees
 #endif
-    static edpe::CbMapBounce s_bounce;
+    // Bounce counters come from the census object via EdpeDebugBounceSummary (context_census.h).
+    // Tracked builds always link it: debug_hook.cpp is added to EDPE_DXGI in the same
+    // if(EDPE_BUILD_PROBES) block that adds EdpeDebugBounceSummary to context_census.cpp, so no
+    // #ifdef here. On pre-test-module bases the census file has no such function, and those bases
+    // are built by apply_hook.py, which injects its own definition into context_census.cpp (the
+    // census object lives in an anonymous namespace there, so the hook cannot read it directly).
     wchar_t bounce[200]{};
-    swprintf_s(bounce, 200, L"bounce(mode=%d auto=%d tripped=%d reason=%d bounced=%llu flushed=%llu open=%zu)",
-               static_cast<int>(s_bounce.mode()), static_cast<int>(s_bounce.autoState()),
-               s_bounce.isTripped() ? 1 : 0, static_cast<int>(s_bounce.lastTripReason()),
-               static_cast<unsigned long long>(s_bounce.bouncedMapCount()),
-               static_cast<unsigned long long>(s_bounce.flushedUnmapCount()), s_bounce.openSlotCount());
+    EdpeDebugBounceSummary(bounce, 200);
     SYSTEMTIME st;
     GetLocalTime(&st);
     wchar_t msg[480];
@@ -250,10 +254,10 @@ void logTimeline(bool menuVisible) {
 
 } // namespace
 
-void EdpeDebugTick(bool devMode) {
+void EdpeDebugTick(bool devMode, bool menuVisible) {
     if (!devMode) return;
     if (!g.tried) tryLoad();
-    logTimeline(UiMenuVisible());
+    logTimeline(menuVisible);
     EdpeDredPoll();
     if (g.ok && g.module.tick) g.module.tick();
 }

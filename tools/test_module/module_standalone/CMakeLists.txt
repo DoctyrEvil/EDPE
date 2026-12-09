@@ -1,5 +1,5 @@
-# Legacy standalone module build (pre-test-module branches only). Used by edpe-test.ps1 when the
-# ref under test predates tools/test_module/: builds edpe_debug.dll against that tree's imgui.
+# Legacy standalone module build. Used by edpe-test.ps1 on refs without tools/test_module/ in
+# the tree (every ref before this folder was added): builds edpe_debug.dll against that tree's imgui.
 #   cmake -S tools/test_module/module_standalone -B <build> -A x64 -DEDPE_TREE=<worktree>
 cmake_minimum_required(VERSION 3.25)
 project(edpe_debug LANGUAGES CXX)

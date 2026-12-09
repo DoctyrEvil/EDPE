@@ -22,6 +22,11 @@ extern "C" {
 #define EDPE_DEBUG_PROVIDER_FSR31 31
 #define EDPE_DEBUG_PROVIDER_FSR4 4
 
+// EDPE self-test report block label width: the writer pads the label column to 38 chars
+// (test_module.cpp, "%-38s"), plus up to 5 for the "R1 "/"R2 " round prefixes. name holds a
+// full label; longer labels are truncated by the parser, never overflow (UTF-8, NUL kept).
+#define EDPE_DEBUG_BLOCK_NAME_CHARS 64
+
 // Parsed view of one measured block of a self-test report (the "PASS R1 AMD FSR 4.1.2
 // frames=600 median=..." lines). Plain C so any offline tool can use it without the module.
 struct EdpeDebugBlockStat {
@@ -32,7 +37,7 @@ struct EdpeDebugBlockStat {
     double maxMs;
     double gpuMs;          // -1 when the line carries no gpu= field
     unsigned switches;
-    char name[64];         // block label, UTF-8 ("R1 AMD FSR 4.1.2")
+    char name[EDPE_DEBUG_BLOCK_NAME_CHARS];  // block label, UTF-8 ("R1 AMD FSR 4.1.2")
 };
 
 struct EdpeDebugHost {

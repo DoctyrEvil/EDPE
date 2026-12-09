@@ -3,6 +3,7 @@
 #include <dxgi.h>
 #include <d3d11.h>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 
@@ -148,4 +149,9 @@ void ContextCensusSetHudDebugMode(int mode);
 int ContextCensusGetHudDebugMode();
 float ContextCensusGetHudMaskCoverage();
 unsigned ContextCensusGetHudDrawsReplayed();
+
+// Bounce-state summary for the developer test module timeline marker (tools/test_module). Reads
+// the process-wide bounce object (cb_map_bounce.h), so a marker shows whether map-bounce is
+// tripped mid-test. Compiled into EDPE_DXGI only with EDPE_BUILD_PROBES=ON.
+void EdpeDebugBounceSummary(wchar_t* out, size_t count);
 

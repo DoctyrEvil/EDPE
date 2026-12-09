@@ -346,7 +346,8 @@ add_dependencies(EDPE_DXGI edpe_runtime_dlls)
 # adds the gated exports (compiled under EDPE_TEST_EXPORTS) to the .def the proxy links, so a
 # default build has neither and the two cannot drift apart. The gate is re-evaluated at every
 # configure (NOT @VAR@: that substitutes the cached value, which can lag an -D change): the
-# .def.in ends with a newline, so the block lines append directly.
+# .def.in ends with a newline, so the block lines append directly. One if-block: the option is
+# read once, and every gated thing (hook sources, exports, module, offline test) lives inside it.
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/dxgi_proxy.def.in" _edpe_def_text)
 if(EDPE_BUILD_PROBES)
     target_compile_definitions(EDPE_DXGI PRIVATE EDPE_TEST_EXPORTS=1)
@@ -360,9 +361,7 @@ if(EDPE_BUILD_PROBES)
     string(APPEND _edpe_def_text "    EDPE_BeginDrawHooksForTest=EdpeBeginDrawHooksForTest
     EDPE_SetSceneDepthForTest=EdpeSetSceneDepthForTest
 ")
-endif()
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dxgi_proxy.gen.def" CONTENT "${_edpe_def_text}")
-if(EDPE_BUILD_PROBES)
+
     add_library(edpe_debug SHARED
         tools/test_module/test_module.cpp
         tools/test_module/capture_section.inc)
@@ -384,6 +383,7 @@ if(EDPE_BUILD_PROBES)
     add_dependencies(test_module_report_test edpe_debug)
     add_test(NAME test_module_report COMMAND test_module_report_test $<TARGET_FILE:edpe_debug>)
 endif()
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dxgi_proxy.gen.def" CONTENT "${_edpe_def_text}")
 
 enable_testing()
 add_executable(temporal_math_test tests/temporal_math.cpp)

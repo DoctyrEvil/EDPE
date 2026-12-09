@@ -5,7 +5,8 @@ An in-game test module for EDPE developers, and a PowerShell driver that builds,
 It is a developer tool. On refs that carry `tools/test_module/` it lives in the tree behind
 `-DEDPE_BUILD_PROBES=ON`: a default (release) build contains none of it, and CI never enables the
 option. Older refs are built by injection in a throwaway worktree (`apply_hook.py`), so they gain
-no code at all.
+no code at all. The tracked module is part of the tree by design: the gate, not obscurity, keeps
+it out of release builds.
 
 ## What it is, and what it is not
 

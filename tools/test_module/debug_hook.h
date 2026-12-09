@@ -11,5 +11,6 @@ void EdpeDebugFrame(bool devMode, bool menuVisible);
 
 // Call once per presented frame before the UI early-return, so the module keeps running with
 // the menu closed: loads the DLL on first call, logs timeline markers, polls DRED, ticks the
-// module.
-void EdpeDebugTick(bool devMode);
+// module. menuVisible is the caller's UI state (cfg.devMode's companion), read once per frame
+// so the marker line and the module agree on one value.
+void EdpeDebugTick(bool devMode, bool menuVisible);

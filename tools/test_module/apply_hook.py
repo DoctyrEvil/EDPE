@@ -1,9 +1,13 @@
 """Apply the EDPE debug hook to an EDPE worktree. Usage: apply_hook.py <edpe-tree> [--forensics]
 
 Copies the hook sources into src/ and makes small, anchored edits (CMakeLists.txt source list, the D3D12 bridge DRED
-calls, the ui.cpp include and frame calls, a log line for each game ResizeBuffers call in dxgi_observer.cpp, and a
-bounce-state summary function in context_census.cpp). Exits non-zero
+calls, the ui.cpp include and frame calls, a log line for each game ResizeBuffers call in dxgi_observer.cpp). Exits non-zero
 if an anchor is missing or ambiguous, so a drifted tree fails loudly instead of building without the hook.
+
+The bounce-state summary in the timeline marker comes from EdpeDebugBounceSummary, which lives in
+context_census.cpp on tracked refs (EDPE_BUILD_PROBES). On pre-test-module bases it does not exist:
+the hook falls back to an empty bounce field, so the marker line stays honest (no counters) and the
+injection never edits context_census.cpp.
 
 --forensics adds a guard in PerfTracker that logs corrupt history indices and recovers. It is off by default because
 it can hide the memory corruption it was written to catch.
@@ -151,8 +155,10 @@ edit("src/ui.cpp", [
     # Anchor on the early-return body, not just the if: EdpeDebugTick must run every frame
     # (it logs timeline markers and polls DRED), so it goes before the return, not inside
     # the branch. The if-line alone would match a drifted tree and silently skip the tick.
+    # show_menu is the frame's UI state (menu_visible.load() above): pass it so the marker
+    # line and the module agree on one value instead of racing a second read.
     ("    if (!show_menu && !show_perf && !show_debug_view) {\n        std::lock_guard lock(input_mutex);\n",
-     "    EdpeDebugTick(cfg.devMode);\n    if (!show_menu && !show_perf && !show_debug_view) {\n        std::lock_guard lock(input_mutex);\n"),
+     "    EdpeDebugTick(cfg.devMode, show_menu);\n    if (!show_menu && !show_perf && !show_debug_view) {\n        std::lock_guard lock(input_mutex);\n"),
 ])
 # Log every ResizeBuffers call from the game, so a test can see whether a window change (for example a frame change
 # after frame generation teardown, or a switch between windowed and fullscreen) made the game resize its swap chain.
@@ -167,11 +173,13 @@ edit("src/dxgi_observer.cpp", [
      "    }\n"
      "    UiOnResize(swap_chain);\n"),
 ])
-# Bounce-state summary, written into every timeline marker by the hook (always applied: it only adds a function).
-# It goes at file scope, right before ContextCensusOnPresent: the bounce object in context_census.cpp lives in an
-# anonymous namespace (internal linkage), so a summary placed there would not link from debug_hook.cpp. The
-# function owns its own CbMapBounce instance and reads only the counters that survive reset(); mode/autoState/
-# lastTripReason read 0 (Default), which is honest for a process-wide marker line and never touches game state.
+# Bounce-state summary: EdpeDebugBounceSummary is declared in context_census.h and defined in
+# context_census.cpp on tracked refs (EDPE_BUILD_PROBES). Pre-test-module bases have no such
+# definition, so inject one at file scope right before ContextCensusOnPresent: the census object
+# lives in an anonymous namespace there, so the hook cannot read it directly. The injected
+# function owns its own CbMapBounce instance and reads only the counters that survive reset();
+# mode/autoState/lastTripReason read 0 (Default), which is honest for a process-wide marker line
+# and never touches game state.
 edit("src/context_census.cpp", [
     ("void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame, UINT flags) {\n",
      "void EdpeDebugBounceSummary(wchar_t* out, size_t count) {\n"

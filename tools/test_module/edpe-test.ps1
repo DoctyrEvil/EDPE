@@ -215,7 +215,11 @@ function Resolve-Sha([string]$repo, [string]$ref) {
     $target = if ($ref) { $ref } else { 'HEAD' }
     $sha = (& git -C $repo rev-parse --short=7 "$target^{commit}" 2>$null)
     if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "Cannot resolve '$target' in $repo." }
-    return $sha.Trim()
+    $sha = $sha.Trim()
+    # Every caller passes this to cat-file / worktree add / checkout: a 40-char hex is the
+    # only form that cannot be re-resolved to something else between here and there.
+    if ($sha -notmatch '^[0-9a-f]{7,40}$') { throw "Resolved ref is not a hex commit: '$sha'." }
+    return $sha
 }
 
 function Get-ArchiveDir([string]$sha) {
@@ -235,9 +239,11 @@ function Invoke-Build([string]$repo, [string]$sha) {
     # gets the host hook (debug_hook.cpp/debug_dred.cpp) and the EDPE_*ForTest exports;
     # edpe_debug.dll builds next to it. Pre-test-module refs fall through to the injection path
     # below, unchanged: it is how old branches (and --forensics) are still built.
-    $tracked = (& git -C $repo cat-file -e "${sha}:tools/test_module/CMakeLists.txt" 2>$null) -eq $0
+    $tracked = ($sha -match '^[0-9a-f]{7,40}$') -and ((& git -C $repo cat-file -e "${sha}:tools/test_module/CMakeLists.txt" 2>$null) -eq $0)
     if ($tracked -and -not $Forensics) {
-        $build = Join-Path $repo 'build-test'
+        # Build root in the harness WorkDir, not in the checkout: one place for build caches,
+        # and a stale cache can never disagree with the legacy path's worktree build.
+        $build = Join-Path $work 'build-test'
         Invoke-Native cmake @('-S', $repo, '-B', $build, '-A', 'x64', '-DEDPE_BUILD_PROBES=ON')
         Invoke-Native cmake @('--build', $build, '--config', 'Release', '--target', 'EDPE_DXGI', 'edpe_debug', '--parallel')
         New-Item -ItemType Directory -Force $archive | Out-Null
@@ -254,7 +260,10 @@ function Invoke-Build([string]$repo, [string]$sha) {
         if (Test-Path (Join-Path $repo 'edpe.ini')) { Copy-Item (Join-Path $repo 'edpe.ini') (Join-Path $archive 'edpe.ini.default') -Force }
         $branch = (& git -C $repo name-rev --name-only --no-undefined $sha 2>$null)
         Set-Content (Join-Path $archive 'build.txt') @("commit=$sha", "name=$branch", 'hook=tracked-probes', "built=$(Get-Date -Format s)") -Encoding ascii
-        ctest --test-dir $build -C Release --output-on-failure
+        # Offline only: the GPU tests (fg/presenter/fsr_fg, upscaler_dejitter) can reset the
+        # adapter mid-suite; this harness must not be a way to hang a box. test_module_report is
+        # the only test that needs no GPU and no desktop session.
+        ctest --test-dir $build -C Release -R 'test_module_report' --output-on-failure
         "Built $sha with the tracked test module (EDPE_BUILD_PROBES=ON): $archive"
         return
     }

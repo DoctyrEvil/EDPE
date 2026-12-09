@@ -44,20 +44,15 @@ int run(HMODULE dll) {
 
     EdpeDebugBlockStat blocks[8]{};
     const int n = parse(kReport, blocks, 8);
-    check(n == 4, "parses the four block lines (summary/continuation lines are skipped)");
-    for (int i = 0; i < n && i < 8; ++i) {
-        std::printf("      [%d] status=%d frames=%llu median=%.2f gpu=%.2f switches=%u name='%s'\n",
-                   i, blocks[i].status, blocks[i].frames, blocks[i].medianMs, blocks[i].gpuMs,
-                   blocks[i].switches, blocks[i].name);
-    }
     if (n != 4) {
-        std::printf("      got %d\n", n);
+        std::printf("FAIL  expected 4 blocks, got %d\n", n);
         for (int i = 0; i < n && i < 8; ++i) {
             std::printf("      [%d] status=%d frames=%llu median=%.2f gpu=%.2f switches=%u name='%s'\n",
                        i, blocks[i].status, blocks[i].frames, blocks[i].medianMs, blocks[i].gpuMs,
                        blocks[i].switches, blocks[i].name);
         }
     } else {
+        check(true, "parses the four block lines (summary/continuation lines are skipped)");
         check(blocks[0].status == 2 && blocks[0].frames == 0, "SKIP block: status SKIP, zero frames");
         check(strcmp(blocks[0].name, "NVIDIA DLSS") == 0, "SKIP block: name 'NVIDIA DLSS'");
         check(blocks[1].status == 0 && blocks[1].frames == 600, "PASS block: status PASS, 600 frames");

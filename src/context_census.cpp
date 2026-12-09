@@ -17275,6 +17275,19 @@ unsigned ContextCensusGetHudDrawsReplayed() {
     return subs > 0 ? subs : s_hud_mask_latest_draws.load(std::memory_order_relaxed);
 }
 
+// Bounce-state summary for the developer test module timeline marker (tools/test_module): the
+// census owns the process-wide bounce object, so this is the only honest source for those
+// counters. Reads s_cb_map_bounce without touching it; mode/autoState/lastTripReason reflect
+// what configure() and any trip set. EDPE_BUILD_PROBES only (declared in context_census.h).
+void EdpeDebugBounceSummary(wchar_t* out, size_t count) {
+    if (!out || count == 0) return;
+    swprintf_s(out, count, L"bounce(mode=%d auto=%d tripped=%d reason=%d bounced=%llu flushed=%llu open=%zu)",
+               static_cast<int>(s_cb_map_bounce.mode()), static_cast<int>(s_cb_map_bounce.autoState()),
+               s_cb_map_bounce.isTripped() ? 1 : 0, static_cast<int>(s_cb_map_bounce.lastTripReason()),
+               static_cast<unsigned long long>(s_cb_map_bounce.bouncedMapCount()),
+               static_cast<unsigned long long>(s_cb_map_bounce.flushedUnmapCount()), s_cb_map_bounce.openSlotCount());
+}
+
 
 
 void ContextCensusMarkSmoothMotionDevice(ID3D11Device* device, ID3D11DeviceContext* immContext) {
