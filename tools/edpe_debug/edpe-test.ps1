@@ -38,7 +38,7 @@ Where Collect writes results. Default: .\edpe-test-results
 The external\ folder (SDKs, imgui) shared with the worktree through a junction. Default: <RepoDir>\external, or the main checkout's external\ when RepoDir is a linked worktree.
 
 .PARAMETER Backend
-Upscaler selected at game start: Bypass, DLSS, FSR3, TAA or FSR4. Default FSR4.
+Upscaler selected at game start: Bypass, DLSS, FSR3, TAA or FSR4. Default FSR4. Maps to edpe.ini ids: Bypass=0 DLSS=1 FSR3=2 TAA=4 ModdedTAA=3 FSR4=5 (FSR 4.1.2 = AMD FSR backend + FSR 4 provider; id 4 is plain TAA, never FSR4).
 
 .PARAMETER StartDelay
 Upscaler frames to wait before an AutoRun self-test starts. Default 3600 (about 20 to 30 seconds of rendering). The count starts when the upscaler first runs, so a short delay can start the test while the scene is still settling after a load.
@@ -130,7 +130,7 @@ $inv = [System.Globalization.CultureInfo]::InvariantCulture
 # Files this script may replace in the game folder. Everything else is left alone.
 $managedFiles = @('dxgi.dll', 'edpe.ini', 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_upscaler_dx12.dll',
     'amd_fidelityfx_framegeneration_dx12.dll', 'nvngx_dlss.dll', 'edpe_debug.dll', 'edpe_debug.ini')
-$backendIds = @{ Bypass = 0; DLSS = 1; FSR3 = 2; TAA = 3; FSR4 = 4 }
+$backendIds = @{ Bypass = 0; DLSS = 1; FSR3 = 2; TAA = 3; FSR4 = 5 }
 $modeIds = @{ NativeAA = 1; Quality = 2; Performance = 4 }
 
 # ---------------------------------------------------------------- helpers
