@@ -1,0 +1,35 @@
+# EDPE developer test module (`tools/test_module`)
+
+In-game self-test and scripted capture for the EDPE upscaler stack, plus the driver scripts.
+Built only with `-DEDPE_BUILD_PROBES=ON`; a default (release) build contains none of it.
+Full workflow documentation: [docs/developer-test-harness.md](../../docs/developer-test-harness.md).
+
+| Path | What |
+|---|---|
+| `edpe-test.ps1` | Driver: `Status`, `Build`, `Deploy`, `Collect`, `Restore`. `Get-Help .\tools\test_module\edpe-test.ps1 -Full` lists the parameters. Refs with this folder build tracked (`-DEDPE_BUILD_PROBES=ON`); older refs fall back to the worktree + `apply_hook.py` injection |
+| `edpe_debug_api.h` | Versioned plain-C ABI between the host hook and the module (v1), plus `EdpeDebugParseReport` for offline report parsing |
+| `debug_hook.{cpp,h}` | Host side: loads `edpe_debug.dll` when dev mode is on (`[Overlay] DEV` first, `[General] DEV` fallback per config.h), exposes the host table, logs timeline markers. Tick runs per Present via `EdpeDebugTick(cfg.devMode)` |
+| `debug_dred.{cpp,h}` | DRED for the bridge's D3D12 devices; inline no-ops when `debug_dred.cpp` is not linked |
+| `test_module.cpp` | The module (`edpe_debug.dll`): self-test, switch stress, scripted FG capture, report writer, "EDPE Developer Tests" menu tab |
+| `capture_section.inc` | Scripted PresentMon capture, included into `test_module.cpp` |
+| `apply_hook.py` | Legacy injection for pre-test-module branches: copies the hook into a throwaway worktree and makes anchored edits. Fails if an anchor moved |
+| `analyze_capture.py` | Prints the per-phase table for a capture folder |
+| `present_mode_timeline.py` | Present-mode timeline from a capture folder (used by `Collect`) |
+
+```powershell
+.\tools\test_module\edpe-test.ps1 Status
+.\tools\test_module\edpe-test.ps1 Deploy -Ref <branch> -AutoRun -AutoExit
+.\tools\test_module\edpe-test.ps1 Collect -Scene "main menu"
+.\tools\test_module\edpe-test.ps1 Restore
+```
+
+## Release-clean gate
+
+- `EDPE_BUILD_PROBES=OFF` (default): no code from this folder in `dxgi.dll`, no
+  `edpe_debug.dll` target, gated exports absent from the generated `.def` and not compiled
+  (`EDPE_TEST_EXPORTS`). Nothing to forget to turn off.
+- `EDPE_BUILD_PROBES=ON`: diagnostic build — `dxgi.dll` + `edpe_debug.dll` + SDK runtimes.
+  The hook compiles on FSR4 and pre-FSR4 trees (`EDPE_DEBUG_HAS_FSR4` probed from the tree).
+- CI: standard runners have no GPU or desktop session, so they build with the option OFF and
+  run only the offline tests (`test_module_report` parses a fixture report through the module's
+  exported parser; no GPU, no game).
