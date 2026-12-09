@@ -239,7 +239,10 @@ function Invoke-Build([string]$repo, [string]$sha) {
     # gets the host hook (debug_hook.cpp/debug_dred.cpp) and the EDPE_*ForTest exports;
     # edpe_debug.dll builds next to it. Pre-test-module refs fall through to the injection path
     # below, unchanged: it is how old branches (and --forensics) are still built.
-    $tracked = ($sha -match '^[0-9a-f]{7,40}$') -and ((& git -C $repo cat-file -e "${sha}:tools/test_module/CMakeLists.txt" 2>$null) -eq $0)
+    # Detection = debug_hook.cpp: the tracked build is defined by compiling it into the proxy.
+    # There is no tools/test_module/CMakeLists.txt: edpe_debug is a root-CMake target, so that
+    # path never exists and the probe would silently fall every tracked ref into injection.
+    $tracked = ($sha -match '^[0-9a-f]{7,40}$') -and ((& git -C $repo cat-file -e "${sha}:tools/test_module/debug_hook.cpp" 2>$null) -eq $0)
     if ($tracked -and -not $Forensics) {
         # Build root in the harness WorkDir, not in the checkout: one place for build caches,
         # and a stale cache can never disagree with the legacy path's worktree build.
