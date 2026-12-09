@@ -350,7 +350,7 @@ add_dependencies(EDPE_DXGI edpe_runtime_dlls)
 # read once, and every gated thing (hook sources, exports, module, offline test) lives inside it.
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/dxgi_proxy.def.in" _edpe_def_text)
 if(EDPE_BUILD_PROBES)
-    target_compile_definitions(EDPE_DXGI PRIVATE EDPE_TEST_EXPORTS=1)
+    target_compile_definitions(EDPE_DXGI PRIVATE EDPE_TEST_EXPORTS=1 EDPE_BUILD_PROBES=1)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/amd_fsr4_engine.h")
         target_compile_definitions(EDPE_DXGI PRIVATE EDPE_DEBUG_HAS_FSR4=1)
     endif()

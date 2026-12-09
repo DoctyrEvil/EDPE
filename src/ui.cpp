@@ -1,4 +1,7 @@
 #include "ui.h"
+#ifdef EDPE_BUILD_PROBES
+#include "debug_hook.h"
+#endif
 #include "log.h"
 #include "context_census.h"
 #include "ui_layer.h"
@@ -1701,6 +1704,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool show_perf = cfg.showPerfOverlay || overlay_capture_pending;
     const bool show_debug_view = false;
 
+#ifdef EDPE_BUILD_PROBES
+    EdpeDebugTick(cfg.devMode, show_menu);
+#endif
     if (!show_menu && !show_perf && !show_debug_view) {
         std::lock_guard lock(input_mutex);
         pending_input.clear();
@@ -3849,6 +3855,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
         }
     } // if (draw_menu)
 
+#ifdef EDPE_BUILD_PROBES
+    EdpeDebugFrame(cfg.devMode, draw_menu);
+#endif
 
     ImGui::Render();
 
