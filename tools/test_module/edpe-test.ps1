@@ -248,7 +248,7 @@ function Invoke-Build([string]$repo, [string]$sha) {
         # and a stale cache can never disagree with the legacy path's worktree build.
         $build = Join-Path $work 'build-test'
         Invoke-Native cmake @('-S', $repo, '-B', $build, '-A', 'x64', '-DEDPE_BUILD_PROBES=ON')
-        Invoke-Native cmake @('--build', $build, '--config', 'Release', '--target', 'EDPE_DXGI', 'edpe_debug', '--parallel')
+        Invoke-Native cmake @('--build', $build, '--config', 'Release', '--target', 'EDPE_DXGI', 'edpe_debug', 'test_module_report_test', '--parallel')
         New-Item -ItemType Directory -Force $archive | Out-Null
         $out = Join-Path $build 'Release'
         Copy-Item (Join-Path $out 'dxgi.dll') $archive -Force
