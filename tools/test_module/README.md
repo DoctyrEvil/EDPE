@@ -7,12 +7,11 @@ Full workflow documentation: [docs/developer-test-harness.md](../../docs/develop
 | Path | What |
 |---|---|
 | `edpe-test.ps1` | Driver: `Status`, `Build`, `Deploy`, `Collect`, `Restore`. `Get-Help .\tools\test_module\edpe-test.ps1 -Full` lists the parameters. Refs with this folder build tracked (`-DEDPE_BUILD_TEST_MODULE=ON`); older refs fall back to the worktree + `apply_hook.py` injection |
-| `edpe_debug_api.h` | Versioned plain-C ABI between the host hook and the module (v1), plus `EdpeDebugParseReport` for offline report parsing |
+| `edpe_debug_api.h` | Versioned plain-C ABI between the host hook and the module (v2: packed major/minor, byte-size handshake, dynamic provider list `providerCount`/`providerInfo`, DRED toggle), plus `EdpeDebugParseReport` for offline report parsing |
 | `debug_hook.{cpp,h}` | Host side: loads `edpe_debug.dll` when dev mode is on (`[Overlay] DEV` first, `[General] DEV` fallback per config.h), exposes the host table, logs timeline markers. `EdpeDebugTick(devMode, menuVisible)` is called once per Present from the UI frame, before its early-return |
-| `debug_dred.{cpp,h}` | DRED for the bridge's D3D12 devices; inline no-ops when `debug_dred.cpp` is not linked |
+| `debug_dred.{cpp,h}` | DRED for the bridge's D3D12 devices; inline no-ops when `debug_dred.cpp` is not linked. Gated by `[Test] Dred` in `edpe.ini` (default 0): zero DRED calls when off |
 | `test_module.cpp` | The module (`edpe_debug.dll`): self-test, switch stress, scripted FG capture, report writer, "EDPE Developer Tests" menu tab |
 | `capture_section.inc` | Scripted PresentMon capture, included into `test_module.cpp` |
-| `apply_hook.py` | Legacy injection for pre-test-module branches: copies the hook into a throwaway worktree and makes anchored edits. Fails if an anchor moved |
 | `analyze_capture.py` | Prints the per-phase table for a capture folder |
 | `present_mode_timeline.py` | Present-mode timeline from a capture folder (used by `Collect`) |
 
@@ -33,3 +32,13 @@ Full workflow documentation: [docs/developer-test-harness.md](../../docs/develop
 - CI: standard runners have no GPU or desktop session, so they build with the option OFF and
   run only the offline tests (`test_module_report` parses a fixture report through the module's
   exported parser; no GPU, no game).
+- Test builds (`.github/workflows/test-build.yml`, test branches only): builds with
+  `-DEDPE_BUILD_TEST_MODULE=ON`; `edpe_debug.dll` ships inside the existing dxgi bundle
+  (staged by CMake), never standalone. master's workflow does not set the option.
+
+## DRED toggle
+
+`[Test] Dred` in `edpe.ini` (default `0`). The host hook reads it every frame; the developer
+test window's checkbox writes the same key. When off, no DRED API is touched at all (no
+FORCED_ON, no `GetDeviceRemovedReason`). When on, devices created after the switch carry DRED
+— it must be armed before device creation, so a bridge restart re-arms existing devices.
