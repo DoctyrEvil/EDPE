@@ -5,6 +5,9 @@
 #endif
 #include "d3d12_bridge.h"
 
+#ifdef EDPE_TEST_EXPORTS
+#include "debug_dred.h"
+#endif
 #include "log.h"
 #include "renderdoc_support.h"
 #include "system_dll.h"
@@ -164,6 +167,9 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
             const HRESULT fhr = sdkConfig->CreateDeviceFactory(
                 sdkVersion, sdkPathUtf8.c_str(), IID_PPV_ARGS(&deviceFactory_));
             if (SUCCEEDED(fhr)) {
+#ifdef EDPE_TEST_EXPORTS
+                EdpeDredEnableForFactory(deviceFactory_.Get());
+#endif
                 const HRESULT dhr = deviceFactory_->CreateDevice(
                     adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device12_));
                 if (SUCCEEDED(dhr)) {
@@ -189,6 +195,9 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
     }
 
     if (!device12_) {
+#ifdef EDPE_TEST_EXPORTS
+        EdpeDredEnableForSystem(d3d12Module_);
+#endif
         hr = createDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device12_));
         if (FAILED(hr)) {
             logBridgeFailure(L"D3D12CreateDevice(FL_12_0)", hr);
@@ -274,11 +283,17 @@ bool D3D11D3D12Bridge::initialize(ID3D11Device* d3d11Device, const wchar_t* agil
     SetD3D12DebugName(cmdList_.Get(), "EDPE_D3D12Bridge_CmdList");
 
     device11_ = d3d11Device;
+#ifdef EDPE_TEST_EXPORTS
+    EdpeDredRegister(device12_.Get(), d3d11Device);
+#endif
     initialized_ = true;
     return true;
 }
 
 void D3D11D3D12Bridge::shutdown() {
+#ifdef EDPE_TEST_EXPORTS
+    EdpeDredUnregister(device12_.Get());
+#endif
     if (initialized_) {
         waitGpuIdle();
     }
