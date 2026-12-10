@@ -46,6 +46,13 @@ permissions:
   issues: write
   pull-requests: read
 
+env:
+  # Test builds ship the developer test module (edpe_debug.dll inside the dxgi bundle, staged
+  # by CMake; owner decision 2026-12-09). The shared build-edpe action forwards all cmake -D
+  # cache variables from the environment, so this reaches the configure step. master's workflow
+  # stays untouched: only this test-branch file sets it.
+  EDPE_BUILD_TEST_MODULE: 'ON'
+
 jobs:
   build-and-publish:
     name: Build and Publish Test Build

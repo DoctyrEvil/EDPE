@@ -384,6 +384,15 @@ if(EDPE_BUILD_TEST_MODULE)
     target_include_directories(test_module_report_test PRIVATE tools/test_module)
     add_dependencies(test_module_report_test edpe_debug)
     add_test(NAME test_module_report COMMAND test_module_report_test $<TARGET_FILE:edpe_debug>)
+
+    # Stage edpe_debug.dll into the proxy bundle (EDPE_STAGE is defined below with the stage
+    # target; the path is literal here because this block precedes that set()). The test-build
+    # workflow packages build/stage/*.dll, so the module ships inside the existing dxgi bundle
+    # beside its host (owner decision 2026-12-09), never as a standalone artifact.
+    add_custom_command(TARGET edpe_debug POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/stage"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:edpe_debug> "${CMAKE_CURRENT_BINARY_DIR}/stage/edpe_debug.dll")
 endif()
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dxgi_proxy.gen.def" CONTENT "${_edpe_def_text}")
 
