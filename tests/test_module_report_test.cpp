@@ -3,7 +3,7 @@
 // EdpeDebugParseReport. No GPU, no game session, no desktop: the fixture is a real report body
 // trimmed to representative lines (PASS with gpu, SKIP without gpu, stress block with switches).
 // Exits non-zero on the first failure; prints one line per case. Built by CMake target
-// test_module_report_test (only under -DEDPE_BUILD_PROBES=ON).
+// test_module_report_test (only under -DEDPE_BUILD_TEST_MODULE=ON).
 #include "edpe_debug_api.h"
 
 #include <cstdio>

@@ -1,5 +1,5 @@
 // Developer-only D3D12 DRED (Device Removed Extended Data) logging for the D3D11-D3D12 bridge
-// devices. Built into EDPE_DXGI only with -DEDPE_BUILD_PROBES=ON; d3d12_bridge.cpp calls the
+// devices. Built into EDPE_DXGI only with -DEDPE_BUILD_TEST_MODULE=ON; d3d12_bridge.cpp calls the
 // inline helpers below and they do nothing when the translation unit is absent, so test targets
 // that compile d3d12_bridge.cpp without this file still link.
 //

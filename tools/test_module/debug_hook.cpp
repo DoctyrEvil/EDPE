@@ -1,5 +1,5 @@
 // Host side of the EDPE developer test module. See tools/test_module/README.md and
-// edpe_debug_api.h. Compiled into EDPE_DXGI only with -DEDPE_BUILD_PROBES=ON; release builds
+// edpe_debug_api.h. Compiled into EDPE_DXGI only with -DEDPE_BUILD_TEST_MODULE=ON; release builds
 // contain none of this. The module (edpe_debug.dll) is a separate target from the same folder.
 #include "debug_hook.h"
 #include "debug_dred.h"
@@ -238,7 +238,7 @@ void logTimeline(bool menuVisible) {
 #endif
     // Bounce counters come from the census object via EdpeDebugBounceSummary (context_census.h).
     // Tracked builds always link it: debug_hook.cpp is added to EDPE_DXGI in the same
-    // if(EDPE_BUILD_PROBES) block that adds EdpeDebugBounceSummary to context_census.cpp, so no
+    // if(EDPE_BUILD_TEST_MODULE) block that adds EdpeDebugBounceSummary to context_census.cpp, so no
     // #ifdef here. On pre-test-module bases the census file has no such function, and those bases
     // are built by apply_hook.py, which injects its own definition into context_census.cpp (the
     // census object lives in an anonymous namespace there, so the hook cannot read it directly).

@@ -3,7 +3,7 @@
 An in-game test module for EDPE developers, and a PowerShell driver that builds, deploys and collects it. It measures what unit tests and CI cannot: frame times per upscaler option inside the real game, switching between options, and frame generation behavior recorded with PresentMon.
 
 It is a developer tool. On refs that carry `tools/test_module/` it lives in the tree behind
-`-DEDPE_BUILD_PROBES=ON`: a default (release) build contains none of it, and CI never enables the
+`-DEDPE_BUILD_TEST_MODULE=ON`: a default (release) build contains none of it, and CI never enables the
 option. Older refs are built by injection in a throwaway worktree (`apply_hook.py`), so they gain
 no code at all. The tracked module is part of the tree by design: the gate, not obscurity, keeps
 it out of release builds.
@@ -144,7 +144,7 @@ The module forces D3D12 Device Removed Extended Data on for the devices EDPE cre
 
 - `apply_hook.py` is the legacy path for pre-test-module branches: run it only in a throwaway
   worktree, never on a branch you intend to push.
-- On tracked refs (`tools/test_module/` in the tree) `Build` uses `-DEDPE_BUILD_PROBES=ON`; the
+- On tracked refs (`tools/test_module/` in the tree) `Build` uses `-DEDPE_BUILD_TEST_MODULE=ON`; the
   gate is what keeps release builds clean, so never enable it in CI or a release configure.
 - `-Forensics` adds a guard in `PerfTracker` that recovers from corrupt history indices. It can hide the memory corruption it was written to find, so use it only to keep a log alive while chasing one crash.
 - Do not switch the upscaler with FG on in a build that lacks the FG teardown fix. That sequence caused a GPU hang and a bluescreen on one test machine.

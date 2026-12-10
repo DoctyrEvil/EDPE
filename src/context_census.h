@@ -152,6 +152,8 @@ unsigned ContextCensusGetHudDrawsReplayed();
 
 // Bounce-state summary for the developer test module timeline marker (tools/test_module). Reads
 // the process-wide bounce object (cb_map_bounce.h), so a marker shows whether map-bounce is
-// tripped mid-test. Compiled into EDPE_DXGI only with EDPE_BUILD_PROBES=ON.
+// tripped mid-test. Compiled into EDPE_DXGI only with EDPE_TEST_EXPORTS (EDPE_BUILD_TEST_MODULE=ON).
+#ifdef EDPE_TEST_EXPORTS
 void EdpeDebugBounceSummary(wchar_t* out, size_t count);
+#endif
 

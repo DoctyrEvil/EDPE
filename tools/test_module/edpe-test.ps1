@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
 Build, deploy and collect results for the EDPE in-game developer test module.
-Refs that carry tools/test_module/ build tracked: one cmake -DEDPE_BUILD_PROBES=ON, no injection.
+Refs that carry tools/test_module/ build tracked: one cmake -DEDPE_BUILD_TEST_MODULE=ON, no injection.
 Older refs build in a throwaway worktree with the debug hook applied (apply_hook.py), so no test
 code can reach a pull request even on pre-test-module branches.
 
 .DESCRIPTION
 One driver for the whole workflow. Refs that carry tools/test_module/ build tracked: one cmake
-configure with EDPE_BUILD_PROBES=ON, no injection. Older refs build in a throwaway worktree with
+configure with EDPE_BUILD_TEST_MODULE=ON, no injection. Older refs build in a throwaway worktree with
 the debug hook applied (apply_hook.py), so no test code can reach a pull request even on
 pre-test-module branches.
 
@@ -235,7 +235,7 @@ function Invoke-Build([string]$repo, [string]$sha) {
     $archive = Get-ArchiveDir $sha
 
     # Tracked test module: on a ref whose tools/test_module/ is in the tree, the whole thing is
-    # one cmake configure with EDPE_BUILD_PROBES=ON - no worktree, no apply_hook.py. dxgi.dll
+    # one cmake configure with EDPE_BUILD_TEST_MODULE=ON - no worktree, no apply_hook.py. dxgi.dll
     # gets the host hook (debug_hook.cpp/debug_dred.cpp) and the EDPE_*ForTest exports;
     # edpe_debug.dll builds next to it. Pre-test-module refs fall through to the injection path
     # below, unchanged: it is how old branches (and --forensics) are still built.
@@ -247,7 +247,7 @@ function Invoke-Build([string]$repo, [string]$sha) {
         # Build root in the harness WorkDir, not in the checkout: one place for build caches,
         # and a stale cache can never disagree with the legacy path's worktree build.
         $build = Join-Path $work 'build-test'
-        Invoke-Native cmake @('-S', $repo, '-B', $build, '-A', 'x64', '-DEDPE_BUILD_PROBES=ON')
+        Invoke-Native cmake @('-S', $repo, '-B', $build, '-A', 'x64', '-DEDPE_BUILD_TEST_MODULE=ON')
         Invoke-Native cmake @('--build', $build, '--config', 'Release', '--target', 'EDPE_DXGI', 'edpe_debug', 'test_module_report_test', '--parallel')
         New-Item -ItemType Directory -Force $archive | Out-Null
         $out = Join-Path $build 'Release'
@@ -267,7 +267,7 @@ function Invoke-Build([string]$repo, [string]$sha) {
         # adapter mid-suite; this harness must not be a way to hang a box. test_module_report is
         # the only test that needs no GPU and no desktop session.
         ctest --test-dir $build -C Release -R 'test_module_report' --output-on-failure
-        "Built $sha with the tracked test module (EDPE_BUILD_PROBES=ON): $archive"
+        "Built $sha with the tracked test module (EDPE_BUILD_TEST_MODULE=ON): $archive"
         return
     }
 

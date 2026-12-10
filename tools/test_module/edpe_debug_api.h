@@ -1,5 +1,5 @@
 // EDPE developer test module ABI (version 1). Shared by the host hook (tools/test_module/
-// debug_hook.cpp, compiled into EDPE_DXGI with EDPE_BUILD_PROBES=ON) and the module
+// debug_hook.cpp, compiled into EDPE_DXGI with EDPE_BUILD_TEST_MODULE=ON) and the module
 // (edpe_debug.dll). Plain C types only, so the two sides need no common runtime. The host
 // passes the table; the module returns its own table. Both carry a version and a size.
 // See tools/test_module/README.md.

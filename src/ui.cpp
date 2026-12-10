@@ -1,5 +1,5 @@
 #include "ui.h"
-#ifdef EDPE_BUILD_PROBES
+#ifdef EDPE_TEST_EXPORTS
 #include "debug_hook.h"
 #endif
 #include "log.h"
@@ -1704,7 +1704,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool show_perf = cfg.showPerfOverlay || overlay_capture_pending;
     const bool show_debug_view = false;
 
-#ifdef EDPE_BUILD_PROBES
+#ifdef EDPE_TEST_EXPORTS
     EdpeDebugTick(cfg.devMode, show_menu);
 #endif
     if (!show_menu && !show_perf && !show_debug_view) {
@@ -3855,7 +3855,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
         }
     } // if (draw_menu)
 
-#ifdef EDPE_BUILD_PROBES
+#ifdef EDPE_TEST_EXPORTS
     EdpeDebugFrame(cfg.devMode, draw_menu);
 #endif
 
