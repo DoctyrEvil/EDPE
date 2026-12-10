@@ -285,8 +285,17 @@ void tryLoad() {
         EdpeLog(msg);
         return;
     }
-    if (!init(&host, &g.module) || !g.module.frame || !g.module.tick) {
+    if (!init(&host, &g.module)) {
         EdpeLog(L"EDPE debug: module refused to initialize");
+        return;
+    }
+    // Re-check the returned table after init: a module that shrinks its own size or drops an
+    // entry point is unusable, and the log must say which.
+    if (g.module.size < MODULE_TABLE_SIZE_MIN || !g.module.frame || !g.module.tick) {
+        wchar_t msg[160];
+        swprintf_s(msg, L"EDPE debug: module table invalid after init (size %u frame=%p tick=%p)",
+                   g.module.size, (void*)g.module.frame, (void*)g.module.tick);
+        EdpeLog(msg);
         return;
     }
     g.ok = true;
