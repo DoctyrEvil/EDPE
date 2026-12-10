@@ -638,6 +638,15 @@ void drawMenu() {
 
     ImGui::Text("Provider: %s", providerLabel().c_str());
     ImGui::Text("FSR 4 available: %s", g_host->isFsr4Available() ? "yes" : "no");
+    // DRED toggle: writes [Test] Dred in edpe.ini through the host (it owns the file). The
+    // host re-reads it every frame, so enabling takes effect immediately; devices created after
+    // the switch carry DRED, existing ones do not (DRED must be set before device creation).
+    if (g_host->dredEnabled && g_host->setDredEnabled) {
+        bool dred = g_host->dredEnabled() != 0;
+        if (ImGui::Checkbox("DRED (device removal breadcrumbs; needs a bridge restart to arm new devices)", &dred)) {
+            g_host->setDredEnabled(dred ? 1 : 0);
+        }
+    }
     ImGui::Separator();
 
     const bool running = g_run.state == RunState::Running;

@@ -101,6 +101,11 @@ struct EdpeDebugHost {
     // explanation (empty when available). Returns 1 on success, 0 for a bad idx or NULL id.
     int (*providerInfo)(int idx, int* id, char* name, uint32_t nameCap,
                         int* available, char* reason, uint32_t reasonCap);
+
+    // DRED toggle ([Test] Dred in edpe.ini, default 0). The host owns edpe.ini (it lives
+    // beside dxgi.dll), so the module's checkbox goes through these instead of writing files.
+    int (*dredEnabled)(void);                        // current state, 0/1 (re-read per call)
+    void (*setDredEnabled)(int enabled);            // writes [Test] Dred=0/1 to edpe.ini
 };
 
 struct EdpeDebugModule {

@@ -31,6 +31,8 @@ void logf(const wchar_t* fmt, ...) {
 }
 
 void applySettings(ID3D12DeviceRemovedExtendedDataSettings1* settings, const wchar_t* path) {
+    // DRED must be configured before the device is created; FORCED_ON is what makes it work
+    // without the app opting in. Only reached when [Test] Dred is on (debug_dred.h wrappers).
     settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
     settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
     settings->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
@@ -171,6 +173,9 @@ struct Registrar {
 } // namespace
 
 void EdpeDredPoll() {
+    // Gated here as well as at the bridge call sites: EdpeDebugTick calls this every frame and
+    // must make no DRED calls (no GetDeviceRemovedReason on any device) when [Test] Dred is off.
+    if (!EdpeDebugDredEnabled()) return;
     std::lock_guard lock(g_mutex);
     for (auto& t : g_tracked) {
         if (t.reported || !t.device12) continue;

@@ -206,11 +206,27 @@ std::filesystem::path hostDirectory() {
     return std::filesystem::path(path).parent_path();
 }
 
+std::filesystem::path g_edpeIniPath;  // edpe.ini beside dxgi.dll; the DRED wrappers read [Test] Dred from it
+
+int hostDredEnabled() { return EdpeDebugDredEnabled() ? 1 : 0; }
+
+void hostSetDredEnabled(int enabled) {
+    if (!g_edpeIniPath.empty()) {
+        WritePrivateProfileStringW(L"Test", L"Dred", enabled ? L"1" : L"0", g_edpeIniPath.c_str());
+    }
+}
+
 void tryLoad() {
     g.tried = true;
     const auto file = hostDirectory() / L"edpe_debug.dll";
     std::error_code ec;
     if (!std::filesystem::exists(file, ec)) return;
+
+    // [Test] Dred in edpe.ini (default 0): publish the ini path so the DRED wrappers in
+    // debug_dred.h can read it every frame; the developer test window's checkbox writes the
+    // same key, so the toggle applies without a restart.
+    g_edpeIniPath = hostDirectory() / L"edpe.ini";
+    g_edpeDredIniPath = g_edpeIniPath.c_str();
 
     // LOAD_WITH_ALTERED_SEARCH_PATH: edpe_debug.dll sits beside dxgi.dll (the game folder), not
     // on the default search path for a DLL loaded by full path. The flag makes Windows resolve its
@@ -261,6 +277,8 @@ void tryLoad() {
     host.log = hostLog;
     host.providerCount = hostProviderCount;
     host.providerInfo = hostProviderInfo;
+    host.dredEnabled = hostDredEnabled;
+    host.setDredEnabled = hostSetDredEnabled;
 
     g.module.size = sizeof(g.module);
     // Size before version: an undersized table makes the version read itself unsafe. The host
