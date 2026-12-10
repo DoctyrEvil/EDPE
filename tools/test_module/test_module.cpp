@@ -760,6 +760,14 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
 
 extern "C" __declspec(dllexport) int EdpeDebugInit(const EdpeDebugHost* host, EdpeDebugModule* out) {
     if (!host || !out) return 0;
+    // Announce our ABI version first, before any guard: on a refusal the host has already read
+    // out->version, so its mismatch log names both sides truthfully instead of showing 0 for a
+    // module that simply declined. {version,size} are covered by the host's size-before-version
+    // check, so writing them unconditionally is safe. The full table (frame/tick/shutdown) is
+    // written only after every guard passes: the host calls g.ok = true only when init returns
+    // 1, so a refused init must leave the function pointers NULL (debug_hook.cpp re-checks
+    // them after init and refuses a half-filled table).
+    out->version = EDPE_DEBUG_API_VERSION;
     // Size before version: an undersized host table makes the version read unsafe. Major must
     // match exactly; a newer minor is accepted (appended members only — the module reads what
     // its size threshold covers). v1 hosts (version < 2.0 packed) are refused, not adapted.
@@ -770,7 +778,6 @@ extern "C" __declspec(dllexport) int EdpeDebugInit(const EdpeDebugHost* host, Ed
     g_host = &g_hostCopy;
     ImGui::SetAllocatorFunctions(host->imguiAlloc, host->imguiFree, host->imguiAllocUser);
     loadSettings();
-    out->version = EDPE_DEBUG_API_VERSION;
     out->size = sizeof(EdpeDebugModule);
     out->frame = frame;
     out->tick = tick;

@@ -281,6 +281,15 @@ void tryLoad() {
     host.setDredEnabled = hostSetDredEnabled;
 
     g.module.size = sizeof(g.module);
+
+    // Call init BEFORE checking the returned table. EdpeDebugInit announces its own ABI
+    // version as its first action (test_module.cpp), so after the call the mismatch log can
+    // name both sides truthfully. Checking before the call meant every refused init logged
+    // "module 0" - the refusal told you nothing about what the module actually speaks.
+    // The guards below stay: an ABI-incompatible or half-filled table is still refused,
+    // now with accurate numbers in the log.
+    const int initOk = init(&host, &g.module);
+
     // Size before version: an undersized table makes the version read itself unsafe. The host
     // fully allocates g.module before init(), so .size is always readable; later members are
     // not. Two separate refusals so the log names the exact failure.
@@ -303,7 +312,7 @@ void tryLoad() {
         EdpeLog(msg);
         return;
     }
-    if (!init(&host, &g.module)) {
+    if (!initOk) {
         EdpeLog(L"EDPE debug: module refused to initialize");
         return;
     }
