@@ -278,22 +278,72 @@ void startRun(bool autoRun) {
         g_run.sharpness = _wtof(s);
     }
 
-    // Options in a fixed order; unavailable ones become a single SKIP entry with the reason.
+    // Dynamic provider list from the host (ABI v2 providerCount/providerInfo): nothing here is
+    // hardcoded, so a backend added to EDPE's enum (e.g. XeSS, owner decision 2026-12-09)
+    // appears in the matrix automatically, unavailable-with-reason on hosts that lack it.
+    // The AMD FSR backend (id 2) is split into the two providers the host can actually select
+    // (FSR 3.1.2 / FSR 4.1.2 via selectProvider); every other backend selects by id.
+    struct Option {
+        int id;            // EDPE_DEBUG_PROVIDER_* used by selectOption/expectedBackend
+        std::string name;  // report label
+        bool available = false;
+        std::string reason;  // why unavailable (empty when available)
+    };
+    std::vector<Option> options;
+    const int count = g_host->providerCount ? g_host->providerCount() : 0;
+    for (int i = 0; i < count; ++i) {
+        int id = 0, avail = 0;
+        char name[64]{}, reason[192]{};
+        if (!g_host->providerInfo(i, &id, name, sizeof(name), &avail, reason, sizeof(reason))) continue;
+        if (id == 2) {  // AMD FSR backend: one option per selectable provider version
+            Option a;
+            a.id = EDPE_DEBUG_PROVIDER_FSR31;
+            a.available = avail != 0;
+            a.reason = reason;
+            a.name = avail ? std::string("AMD FSR 3.1.2") : std::string("AMD FSR (backend unavailable: ") + reason + ")";
+            options.push_back(a);
+            Option f;
+            f.id = EDPE_DEBUG_PROVIDER_FSR4;
+            if (!avail) {
+                f.available = false;
+                f.reason = reason;
+                f.name = std::string("AMD FSR 4.1.2 (backend unavailable: ") + reason + ")";
+            } else if (!g_host->isFsr4Available()) {
+                f.available = false;
+                const std::string why = narrow(g_host->fsr4UnavailableReason());
+                f.reason = why.empty() ? "unavailable" : why;
+                f.name = std::string("AMD FSR 4.1.2 (") + f.reason + ")";
+            } else {
+                f.available = true;
+                f.name = "AMD FSR 4.1.2";
+            }
+            options.push_back(f);
+            continue;
+        }
+        Option o;
+        o.id = id;
+        o.available = avail != 0;
+        o.reason = reason;
+        o.name = avail ? name : (std::string(name) + " (unavailable: " + reason + ")");
+        options.push_back(o);
+    }
+
+    // Options in host order; unavailable ones become a single SKIP entry with the reason. The
+    // native TAA option honors IncludeTaa=0 (edpe_debug.ini): it is dropped, not skipped.
     std::vector<int> available;
-    auto consider = [&](int id, bool isAvailable, const std::string& reason) {
+    auto consider = [&](int id, bool isAvailable, const std::string& reason, const std::string& label) {
         if (isAvailable) { available.push_back(id); return; }
         Phase p;
-        p.name = optionName(id);
+        p.name = label;
         p.id = id;
         p.outcome = Outcome::Skip;
         p.detail = "unavailable: " + reason;
         g_run.phases.push_back(p);
     };
-    consider(EDPE_DEBUG_PROVIDER_BYPASS, true, "");
-    consider(EDPE_DEBUG_PROVIDER_FSR31, g_host->isBackendAvailable(2) != 0, narrow(g_host->backendUnavailableReason(2)));
-    consider(EDPE_DEBUG_PROVIDER_FSR4, g_host->isFsr4Available() != 0, narrow(g_host->fsr4UnavailableReason()));
-    consider(EDPE_DEBUG_PROVIDER_DLSS, g_host->isBackendAvailable(1) != 0, narrow(g_host->backendUnavailableReason(1)));
-    if (g_cfg.includeTaa) consider(EDPE_DEBUG_PROVIDER_TAA, g_host->isBackendAvailable(3) != 0, narrow(g_host->backendUnavailableReason(3)));
+    for (const auto& o : options) {
+        if (o.id == EDPE_DEBUG_PROVIDER_TAA && !g_cfg.includeTaa) continue;
+        consider(o.id, o.available, o.reason, o.name);
+    }
 
     for (int r = 0; r < g_cfg.rounds; ++r) {
         std::vector<int> order = available;
@@ -308,8 +358,11 @@ void startRun(bool autoRun) {
             g_run.phases.push_back(p);
         }
     }
+    // Switch stress needs two selectable providers of the same backend: here FSR 3.1 <-> 4.1
+    // when both are available; any other single backend cannot be stress-switched.
     const bool fsr4 = std::find(available.begin(), available.end(), EDPE_DEBUG_PROVIDER_FSR4) != available.end();
-    if (g_run.stress && fsr4) {
+    const bool fsr31 = std::find(available.begin(), available.end(), EDPE_DEBUG_PROVIDER_FSR31) != available.end();
+    if (g_run.stress && fsr4 && fsr31) {
         Phase s;
         s.name = "switch stress (FSR 3.1.2 <-> 4.1.2)";
         s.kind = Kind::Stress;
@@ -616,8 +669,17 @@ void drawMenu() {
     if (capBusy) ImGui::EndDisabled();
     ImGui::TextDisabled("%s", g_cap.statusText.empty() ? "Schedule: CaptureSequence in edpe_debug.ini. The menu can be closed during a capture; a beep marks each phase." : g_cap.statusText.c_str());
     ImGui::Separator();
-    const int options = 3 + (g_host->isBackendAvailable(1) ? 1 : 0) + (g_cfg.includeTaa ? 1 : 0);
-    const int frames = g_cfg.rounds * options * (g_cfg.warmFrames + g_cfg.holdFrames) +
+    // Estimated length from the host's dynamic provider list: steady options are the available
+    // entries (FSR backend counts as two providers, 3.1.2 + 4.1.2), minus IncludeTaa=0.
+    int steadyOptions = 0;
+    const int pcount = g_host->providerCount ? g_host->providerCount() : 0;
+    for (int i = 0; i < pcount; ++i) {
+        int id = 0, avail = 0;
+        if (!g_host->providerInfo(i, &id, nullptr, 0, &avail, nullptr, 0) || !avail) continue;
+        if (id == EDPE_DEBUG_PROVIDER_TAA && !g_cfg.includeTaa) continue;
+        steadyOptions += (id == 2) ? 2 : 1;
+    }
+    const int frames = g_cfg.rounds * steadyOptions * (g_cfg.warmFrames + g_cfg.holdFrames) +
                        (g_cfg.runStress ? 2 * g_cfg.warmFrames + g_cfg.stressFrames + g_cfg.holdFrames : 0);
     ImGui::TextDisabled("Hold still in a static scene. About %d frames (roughly %d s at 100 fps).", frames, frames / 100);
 
