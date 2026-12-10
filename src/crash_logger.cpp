@@ -496,8 +496,14 @@ static void writeCrashDump(EXCEPTION_POINTERS* ep) {
             do {
                 const DWORD64 modBase = reinterpret_cast<DWORD64>(me.modBaseAddr);
                 const DWORD64 modEnd = modBase + me.modBaseSize;
-                writeFormat(file, "0x%016llX - 0x%016llX  %-28ls  %ls\r\n",
-                            modBase, modEnd, me.szModule, me.szExePath);
+                // Basename only: szExePath is the full path and leaks the local user profile
+                // directory for every DLL loaded from a user folder (third-party injectors,
+                // per-user installs). The crash report is meant to be attached to issues; a
+                // basename still identifies the module, the base address disambiguates duplicates.
+                const wchar_t* modBaseName = wcsrchr(me.szExePath, L'\\');
+                modBaseName = modBaseName ? (modBaseName + 1) : me.szExePath;
+                writeFormat(file, "0x%016llX - 0x%016llX  %ls\r\n",
+                            modBase, modEnd, modBaseName);
             } while (Module32NextW(hSnap, &me));
         }
         CloseHandle(hSnap);
