@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d12.h>
+#include <filesystem>
 
 // True when [Test] Dred is on. Re-reads the ini every frame (the checkbox writes it), so a
 // change applies without a restart. The file read is cheap: one small ini, once per frame.
@@ -29,6 +30,22 @@ inline EdpeDredFns g_edpeDredFns;
 
 // The ini lives beside dxgi.dll (the game folder), read by the hook in debug_hook.cpp.
 inline const wchar_t* g_edpeDredIniPath = nullptr;
+
+// Publish the ini path at DLL load (called from dllmain). The D3D12 bridge creates its factory
+// and device during game startup, long before the first Present runs EdpeDebugTick -> tryLoad:
+// if the path only appears at first tick, EdpeDebugDredEnabled() is false at device creation and
+// the enable/register wrappers silently no-op forever (proven: 'forced on'/'tracking' strings
+// pruned by LTCG as unreachable, zero EDPE DRED lines with [Test] Dred=1). Resolving the path
+// here — GetModuleFileNameW(NULL) is valid at attach, the same source the main config loader
+// uses for [Overlay] DEV — makes the toggle visible to the bridge at creation time.
+inline void EdpeDredInitPathAtLoad() {
+    wchar_t path[32768]{};
+    const DWORD n = GetModuleFileNameW(nullptr, path, 32768);
+    if (n == 0 || n >= 32768) return;
+    std::filesystem::path exe(path);
+    static std::wstring iniPath = (exe.parent_path() / L"edpe.ini").wstring();
+    g_edpeDredIniPath = iniPath.c_str();
+}
 
 inline bool EdpeDebugDredEnabled() {
     if (!g_edpeDredIniPath) return false;

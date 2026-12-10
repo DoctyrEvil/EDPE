@@ -353,6 +353,13 @@ add_dependencies(EDPE_DXGI edpe_runtime_dlls)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/dxgi_proxy.def.in" _edpe_def_text)
 if(EDPE_BUILD_TEST_MODULE)
     target_compile_definitions(EDPE_DXGI PRIVATE EDPE_TEST_EXPORTS=1)
+    # EDPE_CORE too: the DRED enable/register call sites live in src/d3d12_bridge.cpp, which this
+    # tree compiles into EDPE_CORE (not EDPE_DXGI). Without the define there the wrappers compile
+    # out, no call site reaches debug_dred.cpp's enableFactory/applySettings/registerDevice, LTCG
+    # prunes them (proven: 'forced on'/'tracking D3D12 device' strings absent from the linked
+    # dxgi.dll, zero EDPE DRED lines with [Test] Dred=1), and the toggle never arms.
+    target_compile_definitions(EDPE_CORE PRIVATE EDPE_TEST_EXPORTS=1)
+    target_include_directories(EDPE_CORE PRIVATE tools/test_module)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/amd_fsr4_engine.h")
         target_compile_definitions(EDPE_DXGI PRIVATE EDPE_DEBUG_HAS_FSR4=1)
     endif()
