@@ -76,8 +76,10 @@ any deployed copy is removed, and [Overlay] DEV=0 is written so the host hook st
 with -ModuleOnly, -AutoRun, -Capture or -DebugKey (those all need the module).
 
 .PARAMETER Forensics
-Apply the extra crash-forensics edits from apply_hook.py (a guard in PerfTracker that logs and recovers from corrupt state).
-Off by default, because it can hide the bug it is meant to find.
+Legacy pre-test-module injection only: apply the extra crash-forensics edits from apply_hook.py (a guard in
+PerfTracker that logs and recovers from corrupt state). The script lives in the private analysis repo
+(tools/apply_hook.py), not in this branch; -Forensics needs -ExternalDir-free legacy builds and fails if the
+script is absent. Off by default, because it can hide the bug it is meant to find.
 
 .EXAMPLE
 .\edpe-test.ps1 Status
@@ -302,8 +304,12 @@ function Invoke-Build([string]$repo, [string]$sha) {
         New-Item -ItemType Junction -Path $link -Target $ext | Out-Null
     }
 
-    # 3. Hook. Fails loudly if the tree drifted from the anchors.
-    $hookArgs = @('-I', (Join-Path $PSScriptRoot 'apply_hook.py'), $wt)
+    # 3. Hook. The patcher lives in the private analysis repo (GPU_Performance_Analysis/tools/
+    # apply_hook.py), not in this branch: tracked refs never need it, legacy refs only reach this
+    # path with -Forensics. Fails loudly if the tree drifted from the anchors.
+    $hookScript = Join-Path (Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent) 'tools\apply_hook.py'
+    if (-not (Test-Path $hookScript)) { throw "apply_hook.py not found at $hookScript. The patcher is not part of this branch (owner decision): legacy injection builds need the private analysis-repo copy, or build a tracked ref instead." }
+    $hookArgs = @('-I', $hookScript, $wt)
     if ($Forensics) { $hookArgs += '--forensics' }
     Invoke-Native python $hookArgs
 
