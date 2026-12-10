@@ -27,6 +27,7 @@
 
 #include <windows.h>
 #include <dwmapi.h>
+#include <cstddef>
 
 #include <algorithm>
 #include <cstdio>
@@ -687,7 +688,12 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
 }
 
 extern "C" __declspec(dllexport) int EdpeDebugInit(const EdpeDebugHost* host, EdpeDebugModule* out) {
-    if (!host || !out || host->version != EDPE_DEBUG_API_VERSION || host->size < sizeof(EdpeDebugHost)) return 0;
+    if (!host || !out) return 0;
+    // Size before version: an undersized host table makes the version read unsafe. Major must
+    // match exactly; a newer minor is accepted (appended members only — the module reads what
+    // its size threshold covers). v1 hosts (version < 2.0 packed) are refused, not adapted.
+    if (host->size < offsetof(EdpeDebugHost, imguiContext)) return 0;
+    if ((host->version >> 16) != EDPE_DEBUG_API_MAJOR) return 0;
     // The host table lives on the host's stack during init: keep a copy.
     g_hostCopy = *host;
     g_host = &g_hostCopy;

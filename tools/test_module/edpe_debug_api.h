@@ -1,14 +1,25 @@
-// EDPE developer test module ABI (version 1). Shared by the host hook (tools/test_module/
+// EDPE developer test module ABI (version 2). Shared by the host hook (tools/test_module/
 // debug_hook.cpp, compiled into EDPE_DXGI with EDPE_BUILD_TEST_MODULE=ON) and the module
 // (edpe_debug.dll). Plain C types only, so the two sides need no common runtime. The host
 // passes the table; the module returns its own table. Both carry a version and a size.
+// Version is packed: (major << 16) | minor. The v2 layout is shape-compatible with v1 —
+// every v1 member keeps its offset, two function pointers are appended at the end of
+// EdpeDebugHost — but NOT behavior-identical: v2 adds the dynamic provider list
+// (providerCount/providerInfo) and the handshake checks major plus byte-size thresholds
+// instead of exact equality. A v1 module is refused, not adapted: no prebuilt v1 exists
+// publicly (checked 2026-12-09 against filispeen/EDPE releases and a package-manager
+// search: the test module has never shipped outside this branch), so refusing is safe.
 // See tools/test_module/README.md.
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 
-#define EDPE_DEBUG_API_VERSION 1u
+// Packed ABI version: (major << 16) | minor. The v1 constant EDPE_DEBUG_API_VERSION is
+// removed, not kept as an alias: both sides must agree on the pair.
+#define EDPE_DEBUG_API_MAJOR 2u
+#define EDPE_DEBUG_API_MINOR 0u
+#define EDPE_DEBUG_API_VERSION ((EDPE_DEBUG_API_MAJOR << 16) | EDPE_DEBUG_API_MINOR)
 
 #ifdef __cplusplus
 extern "C" {
@@ -77,6 +88,19 @@ struct EdpeDebugHost {
     float (*gpuTimeMs)(void);                        // GPU time of the active backend, last measured
 
     void (*log)(const wchar_t* message);             // writes to edpe.log
+
+    // ABI v2 (appended at the end: every v1 member keeps its offset). Dynamic provider list —
+    // the module must not hardcode which upscalers exist. Indices are stable within a session:
+    // 0 = bypass (EDPE_DEBUG_PROVIDER_BYPASS, always "available"), then every EDPE upscaler
+    // backend in UpscalerBackend enum order (1 NVIDIA DLSS, 2 AMD FSR, 3 TAA, 4 basic TAA).
+    // A future XeSS backend appears here with its own id and reason, no module change (owner
+    // decision 2026-12-09: XeSS is a separate feature like DLSS/FSR).
+    int (*providerCount)(void);                        // number of entries; >= 1
+    // Fills one entry. idx in [0, providerCount()). name/reason are UTF-8, NUL kept; a NULL
+    // buffer or cap 0 skips that field. available is 0/1; reason holds the unavailable
+    // explanation (empty when available). Returns 1 on success, 0 for a bad idx or NULL id.
+    int (*providerInfo)(int idx, int* id, char* name, uint32_t nameCap,
+                        int* available, char* reason, uint32_t reasonCap);
 };
 
 struct EdpeDebugModule {

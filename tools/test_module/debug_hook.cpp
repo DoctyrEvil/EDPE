@@ -17,6 +17,7 @@
 
 #include <filesystem>
 #include <string>
+#include <cwchar>
 
 #include "imgui.h"
 
@@ -135,6 +136,60 @@ const wchar_t* hostFsr4UnavailableReason() { return L"FSR4 not built into this E
 float hostGpuTimeMs() { return mgr().getBackendGpuTimeMs(mgr().getBackend()); }
 void hostLog(const wchar_t* message) { EdpeLog(message); }
 
+// ABI v2 dynamic provider list (edpe_debug_api.h). Index 0 is bypass — always selectable, so
+// always "available" — then every EDPE upscaler backend in UpscalerBackend enum order. A
+// backend added to the enum (e.g. XeSS, owner decision 2026-12-09) appears here automatically:
+// the list is derived from the enum, never hardcoded. reason carries getBackendUnavailableReason
+// so the module can report XeSS-unavailable-with-reason on Intel hosts without new code.
+struct ProviderEntry {
+    int id;
+    const wchar_t* label;
+};
+const ProviderEntry kHostProviders[] = {
+    { 1, L"NVIDIA DLSS" },   // UpscalerBackend::NvidiaDlss
+    { 2, L"AMD FSR" },       // UpscalerBackend::AmdFsr (FSR 3.1/4 split is the AMD provider's own choice)
+    { 3, L"TAA" },           // UpscalerBackend::Taa (EDPE TAAv2)
+    { 4, L"Basic TAA" },     // UpscalerBackend::BasicTaa
+};
+
+int hostProviderCount() { return 1 + static_cast<int>(std::size(kHostProviders)); }
+
+int hostProviderInfo(int idx, int* id, char* name, uint32_t nameCap,
+                     int* available, char* reason, uint32_t reasonCap) {
+    if (!id) return 0;
+    if (idx < 0 || idx >= hostProviderCount()) return 0;
+    if (idx == 0) {
+        *id = EDPE_DEBUG_PROVIDER_BYPASS;
+        if (name && nameCap) snprintf(name, nameCap, "Bypass");
+        if (available) *available = 1;
+        if (reason && reasonCap) reason[0] = '\0';
+        return 1;
+    }
+    const ProviderEntry& e = kHostProviders[idx - 1];
+    *id = e.id;
+    if (name && nameCap) {
+        // Labels are ASCII literals; a narrow copy is exact.
+        int n = WideCharToMultiByte(CP_UTF8, 0, e.label, -1, name, static_cast<int>(nameCap), nullptr, nullptr);
+        if (n <= 0) name[0] = '\0';
+    }
+    const bool avail = mgr().isBackendAvailable(static_cast<edpe::UpscalerBackend>(e.id));
+    if (available) *available = avail ? 1 : 0;
+    if (reason && reasonCap) {
+        if (avail) {
+            reason[0] = '\0';
+        } else {
+            const wchar_t* w = mgr().getBackendUnavailableReason(static_cast<edpe::UpscalerBackend>(e.id));
+            if (w) {
+                int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, reason, static_cast<int>(reasonCap), nullptr, nullptr);
+                if (n <= 0) reason[0] = '\0';
+            } else {
+                reason[0] = '\0';
+            }
+        }
+    }
+    return 1;
+}
+
 struct Loaded {
     bool tried = false;
     HMODULE dll = nullptr;
@@ -172,6 +227,13 @@ void tryLoad() {
         return;
     }
 
+    // Byte-size thresholds for the module table, pinned with the ABI (edpe_debug_api.h):
+    // MODULE_SIZE_MIN_VERSION covers {version,size} so .version is safe to read;
+    // MODULE_TABLE_SIZE_MIN covers every member the host calls (frame/shutdown/tick).
+    // sizeof is compile-time: a drift between the two sides fails here, at build time.
+    constexpr uint32_t MODULE_SIZE_MIN_VERSION = static_cast<uint32_t>(offsetof(EdpeDebugModule, frame));
+    constexpr uint32_t MODULE_TABLE_SIZE_MIN = static_cast<uint32_t>(sizeof(EdpeDebugModule));
+
     EdpeDebugHost host{};
     host.version = EDPE_DEBUG_API_VERSION;
     host.size = sizeof(host);
@@ -197,11 +259,34 @@ void tryLoad() {
     host.fsr4UnavailableReason = hostFsr4UnavailableReason;
     host.gpuTimeMs = hostGpuTimeMs;
     host.log = hostLog;
+    host.providerCount = hostProviderCount;
+    host.providerInfo = hostProviderInfo;
 
     g.module.size = sizeof(g.module);
-    if (!init(&host, &g.module) || g.module.version != EDPE_DEBUG_API_VERSION ||
-        g.module.size < sizeof(g.module) || !g.module.frame) {
-        EdpeLog(L"EDPE debug: module refused to initialize or reports a different API version");
+    // Size before version: an undersized table makes the version read itself unsafe. The host
+    // fully allocates g.module before init(), so .size is always readable; later members are
+    // not. Two separate refusals so the log names the exact failure.
+    if (g.module.size < MODULE_SIZE_MIN_VERSION) {
+        wchar_t msg[128];
+        swprintf_s(msg, L"EDPE debug: module table undersized (size %u) — refusing", g.module.size);
+        EdpeLog(msg);
+        return;
+    }
+    if ((g.module.version >> 16) != EDPE_DEBUG_API_MAJOR) {
+        wchar_t msg[160];
+        swprintf_s(msg, L"EDPE debug: ABI major mismatch (host %u, module %u) — refusing",
+                   EDPE_DEBUG_API_MAJOR, g.module.version >> 16);
+        EdpeLog(msg);
+        return;
+    }
+    if (g.module.size < MODULE_TABLE_SIZE_MIN) {
+        wchar_t msg[160];
+        swprintf_s(msg, L"EDPE debug: module table undersized for ABI v2 (size %u) — refusing", g.module.size);
+        EdpeLog(msg);
+        return;
+    }
+    if (!init(&host, &g.module) || !g.module.frame || !g.module.tick) {
+        EdpeLog(L"EDPE debug: module refused to initialize");
         return;
     }
     g.ok = true;
