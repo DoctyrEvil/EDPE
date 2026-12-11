@@ -11152,17 +11152,20 @@ void tryMotionPair(ID3D11DeviceContext* fallback_context, unsigned long long fra
         return;
     }
     // Distinct-frame pair required: motion vectors need two camera poses. Same-frame stamps
-    // are reachable in motion_camera_frames (stamped on every qualifying bind, so a slow depth
-    // staging readback can pull several frames' binds into one camera-frame window); the
-    // [1] <= [0] clause is defense for the helper's whole input domain - the capture gate
+    // are reachable in motion_camera_frames (stamped per CB-sample readback completion, so a
+    // slow first-sample staging can stamp both slots from binds in one later frame window);
+    // the [1] <= [0] clause is defense for the helper's whole input domain - the capture gate
     // stamps [1] only under frame > [0], so equality is unreachable today at the stamp site.
     // Order matters: sentinel checks first, so an INCOMPLETE pair still waits (returns here
     // silently, bounded by the 120-frame timeout above); only a COMPLETE same-frame pair is
-    // degenerate. A degenerate pair must not compute: reject it, name the cause once, and
-    // clear motion_pair_active so an armed pair never strands waiting for a second qualifying
-    // frame that a single-frame fixture will never render (the caller re-arms via
-    // EDPE_RequestMotionPair). Without the clear, the pair rides out the timeout above and
-    // reports the wrong cause ("pair timed out" vs rejected same-frame).
+    // degenerate. A degenerate pair must not compute: reject it and name the cause once
+    // (EdpeLog dedupes repeats). Do NOT clear motion_pair_active or the retained depth:
+    // EDPE_RequestMotionPair only QUEUES (motion_pair_queued is consumed into the latch by a
+    // fresh camera-pair arm, :16050), so clearing strands a single-call caller permanently -
+    // and dropping motion_depth kills the mixed-frame compute path (depth + two cameras is
+    // sufficient input; queueMotionColor's depth==color gate merely skips HDR color). Reset
+    // the capture stamps to a fresh window instead: remaining Presents form a real pair; if
+    // none arrive, the timeout above names itself with the true cause.
     if (camera_pair_sample_frames[0] == ~0ull ||
         camera_pair_sample_frames[1] == ~0ull ||
         motion_camera_frames[0] != camera_pair_sample_frames[0] ||
@@ -11171,13 +11174,19 @@ void tryMotionPair(ID3D11DeviceContext* fallback_context, unsigned long long fra
         !motion_depth_view) return;
     if (camera_pair_sample_frames[1] <= camera_pair_sample_frames[0]) {
         EdpeLog(L"EDPE: motion candidate pair rejected (same-frame stamps)");
-        motion_pair_active = false;
-        motion_depth.Reset();
-        motion_depth_view.Reset();
-        motion_color_source.Reset();
-        motion_color_view.Reset();
-        motion_early_color_view.Reset();
-        motion_clean_color_target.Reset();
+        camera_pair_armed_after = frame;
+        camera_pair_sample_frames = {~0ull, ~0ull};
+        camera_pair_bind_frame = ~0ull;
+        camera_pair_bind_count = 0;
+        motion_camera_frames = {~0ull, ~0ull};
+        gpu_camera_pair = {};
+        // Mirror the census-reset teardown: a pending first-sample depth would be consumed
+        // against a stale frame stamp and re-pollute the fresh window. Release both slots.
+        for (auto& sample : camera_pair_depth) {
+            if (sample.view) sample.view->Release();
+            if (sample.staging) sample.staging->Release();
+            sample = {};
+        }
         return;
     }
 
