@@ -11151,8 +11151,14 @@ void tryMotionPair(ID3D11DeviceContext* fallback_context, unsigned long long fra
         motion_clean_color_target.Reset();
         return;
     }
+    // Distinct-frame pair required: motion vectors need two camera poses. A slow depth
+    // staging readback can stamp sample_frames[0] and [1] on the SAME frame (the capture
+    // gate at OMSetRenderTargets only checks [1]==~0 before stamping); the diff of one
+    // pose is a degenerate pair. Reject it and keep waiting - the 120-frame timeout above
+    // bounds the wait, and the next real 2-frame pair arms instead.
     if (camera_pair_sample_frames[0] == ~0ull ||
         camera_pair_sample_frames[1] == ~0ull ||
+        camera_pair_sample_frames[1] <= camera_pair_sample_frames[0] ||
         motion_camera_frames[0] != camera_pair_sample_frames[0] ||
         motion_camera_frames[1] != camera_pair_sample_frames[1] ||
         motion_depth_frame != camera_pair_sample_frames[1] ||
