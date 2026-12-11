@@ -11151,18 +11151,35 @@ void tryMotionPair(ID3D11DeviceContext* fallback_context, unsigned long long fra
         motion_clean_color_target.Reset();
         return;
     }
-    // Distinct-frame pair required: motion vectors need two camera poses. A slow depth
-    // staging readback can stamp sample_frames[0] and [1] on the SAME frame (the capture
-    // gate at OMSetRenderTargets only checks [1]==~0 before stamping); the diff of one
-    // pose is a degenerate pair. Reject it and keep waiting - the 120-frame timeout above
-    // bounds the wait, and the next real 2-frame pair arms instead.
+    // Distinct-frame pair required: motion vectors need two camera poses. Same-frame stamps
+    // are reachable in motion_camera_frames (stamped on every qualifying bind, so a slow depth
+    // staging readback can pull several frames' binds into one camera-frame window); the
+    // [1] <= [0] clause is defense for the helper's whole input domain - the capture gate
+    // stamps [1] only under frame > [0], so equality is unreachable today at the stamp site.
+    // Order matters: sentinel checks first, so an INCOMPLETE pair still waits (returns here
+    // silently, bounded by the 120-frame timeout above); only a COMPLETE same-frame pair is
+    // degenerate. A degenerate pair must not compute: reject it, name the cause once, and
+    // clear motion_pair_active so an armed pair never strands waiting for a second qualifying
+    // frame that a single-frame fixture will never render (the caller re-arms via
+    // EDPE_RequestMotionPair). Without the clear, the pair rides out the timeout above and
+    // reports the wrong cause ("pair timed out" vs rejected same-frame).
     if (camera_pair_sample_frames[0] == ~0ull ||
         camera_pair_sample_frames[1] == ~0ull ||
-        camera_pair_sample_frames[1] <= camera_pair_sample_frames[0] ||
         motion_camera_frames[0] != camera_pair_sample_frames[0] ||
         motion_camera_frames[1] != camera_pair_sample_frames[1] ||
         motion_depth_frame != camera_pair_sample_frames[1] ||
         !motion_depth_view) return;
+    if (camera_pair_sample_frames[1] <= camera_pair_sample_frames[0]) {
+        EdpeLog(L"EDPE: motion candidate pair rejected (same-frame stamps)");
+        motion_pair_active = false;
+        motion_depth.Reset();
+        motion_depth_view.Reset();
+        motion_color_source.Reset();
+        motion_color_view.Reset();
+        motion_early_color_view.Reset();
+        motion_clean_color_target.Reset();
+        return;
+    }
 
     D3D11_TEXTURE2D_DESC desc{};
     motion_depth->GetDesc(&desc);
