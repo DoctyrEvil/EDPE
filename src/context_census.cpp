@@ -11173,7 +11173,14 @@ void tryMotionPair(ID3D11DeviceContext* fallback_context, unsigned long long fra
         motion_depth_frame != camera_pair_sample_frames[1] ||
         !motion_depth_view) return;
     if (camera_pair_sample_frames[1] <= camera_pair_sample_frames[0]) {
-        EdpeLog(L"EDPE: motion candidate pair rejected (same-frame stamps)");
+        // Frames in the message: the stamp makes a rejected pair attributable among the doubled
+        // 'camera GPU copy queued bind=100/101' lines (:10361 pattern); the Present frame ties
+        // the reject to a Present index in a red-run log.
+        wchar_t message[128];
+        swprintf_s(message,
+            L"EDPE: motion candidate pair rejected (same-frame stamps frame=%llu present=%llu)",
+            camera_pair_sample_frames[0], frame);
+        EdpeLog(message);
         camera_pair_armed_after = frame;
         camera_pair_sample_frames = {~0ull, ~0ull};
         camera_pair_bind_frame = ~0ull;
