@@ -10547,9 +10547,10 @@ void pollConstantBufferSamples(ID3D11DeviceContext* context) {
                 if (motion_pair_active && parsed &&
                     (sample.bind == kPairFirstSample || sample.bind == kPairSecondSample)) {
                     const unsigned slot = sample.bind - kPairFirstSample;
-                    // Stamp the pair frame into the sample before publishing it; the reject gate in
-                    // tryMotionPair reads pair_stamp after ready. motion_camera_frames stays untouched:
-                    // it is read unsynchronized here, so only the poll thread may write it.
+                    // Stamp the pair frame into the sample before publishing it; the reject gate
+                    // in tryMotionPair is the consumer (see its lock-free-read note).
+                    // motion_camera_frames stays untouched: it is read unsynchronized here, so
+                    // only the poll thread may write it.
                     sample.pair_stamp = sample.after_present;
                     motion_cameras[slot] = camera;
                     motion_camera_frames[slot] = sample.after_present;
@@ -11160,31 +11161,24 @@ void tryMotionPair(ID3D11DeviceContext* fallback_context, unsigned long long fra
         motion_clean_color_target.Reset();
         return;
     }
-    // Degenerate pair check, BEFORE the equality guard: motion_camera_frames[i] can equal
-    // camera_pair_sample_frames[i] while both slots hold the SAME frame, and the equality guard
-    // below would then pass it. Reachable path: after_present is stamped when the staging sample
-    // is QUEUED (last_present_frame at queue time), not when the readback completes. A
-    // kPairFirstSample queued after last_present_frame advanced to frame X carries X, and slot 1
-    // stamps X at the capture gate (OMSetRenderTargets) - both camera poses are then one pose,
-    // and the velocity diff is runner-timing dependent.
-    // The stamps live in constant_buffer_samples: pair_stamp is written by the poll thread
-    // before ready (release) and read here after ready (acquire). A pair CB sample is queued
-    // only when camera_pair_sample_frames[slot] is still ~0 (capture gate), so a ready pair
-    // sample belongs to the window armed before this gate last ran. The poll thread writes
-    // pair_stamp under motion_pair_active, which this teardown clears below under seen_mutex -
-    // the same lock that serializes the capture gate, which queues pair samples only for an
-    // armed window (camera_pair_target >= 0). After the teardown no pair sample can be
-    // re-stamped, so the stamps are stable here without a lock. motion_camera_frames itself
-    // is never read here (the poll thread writes it unsynchronized).
-    // A rejected pair must stay rejectable: clear the pair_stamp of every PAIR CB sample,
-    // ready or not - a queued-but-unready sample can carry the same duplicate stamp and a
-    // re-requested pair would reject again. A degenerate pair must not compute: reject it and
-    // name the cause once (EdpeLog dedupes repeats). Reset is consistent with the Present
-    // cleanup teardown (:15327-family): camera_pair_target cleared with the window,
-    // motion_depth_frame reset with motion_depth, all under seen_mutex because OMSetRenderTargets
-    // and the Present cleanup mutate camera_pair_sample_frames and release camera_pair_depth
-    // under that lock. camera_pair_armed_after is NOT extended: the pair is finished, not
-    // re-armed; EDPE_RequestMotionPair queues a fresh request for the next window.
+    // Degenerate pair check, BEFORE the equality guard: both camera slots can hold the SAME
+    // frame and the equality guard below would pass it. Reachable path: after_present is stamped
+    // when the staging sample is QUEUED (last_present_frame at queue time), not when the
+    // readback completes. A kPairFirstSample queued after last_present_frame advanced to frame
+    // X carries X, and slot 1 stamps X at the capture gate (OMSetRenderTargets) - both camera
+    // poses are then one pose, and the velocity diff is runner-timing dependent.
+    // Lock-free read: pair_stamp is written by the poll thread before ready (release) and read
+    // here after ready (acquire). The poll thread stamps only while motion_pair_active is set,
+    // and this teardown clears that latch under seen_mutex - the same lock serializing the
+    // capture gate - so after the reject no pair sample can be re-stamped and the stamps are
+    // stable here. motion_camera_frames itself is never read here (poll thread writes it
+    // unsynchronized).
+    // Reset clears every pair-owned slot, matching the Present cleanup teardown (:15446):
+    // target, window stamps, depth with its stamp, and the pair CB samples' stamps - ready or
+    // not, else an unready sample republishes the duplicate stamp and a re-requested pair
+    // rejects again. camera_pair_armed_after is NOT extended: the pair is finished, not
+    // re-armed; EDPE_RequestMotionPair queues a fresh request for the next window. Cause is
+    // named once (EdpeLog dedupes repeats).
     unsigned long long pair_stamps[2] = {~0ull, ~0ull};
     bool stamps_ready[2] = {false, false};
     for (const auto& sample : constant_buffer_samples) {

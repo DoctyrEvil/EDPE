@@ -803,8 +803,9 @@ int wmain(int argc, wchar_t** argv) {
             std::fprintf(stderr, "FAILED CHECK: %s\n", name);
             passed = false;
             // Repro log (owner review 2026-12-11): the first failure dumps the motion-decision
-            // lines from edpe.log plus the renderer name, so a CI flake is diagnosable from the
-            // job output alone. Motion lines are UTF-8 bytes; byte search is deliberate.
+            // lines from edpe.log plus adapter 0's name (via the proxy's CreateDXGIFactory1),
+            // so a CI flake is diagnosable from the job output alone. Motion lines are UTF-8
+            // bytes; byte search is deliberate.
             if (!repro_dumped) {
                 repro_dumped = true;
                 char renderer[128]{};
@@ -827,7 +828,7 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 std::fprintf(stderr, "REPRO: renderer=\"%s\"\n", renderer);
                 static const char* kMotionPatterns[] = {
-                    "motion pair rejected", "currentAfterPresent", "motion grid",
+                    "pair rejected", "currentAfterPresent", "motion grid",
                     "camera GPU copy queued", "motion candidate", "afterPresent=",
                 };
                 for (const char* pattern : kMotionPatterns) {
@@ -845,6 +846,7 @@ int wmain(int argc, wchar_t** argv) {
                         hit = end ? end + 1 : hit + std::strlen(hit);
                         ++shown;
                     }
+                    if (shown == 12 && hit && *hit) std::fprintf(stderr, "REPRO: ... (truncated)\n");
                 }
             }
         }
