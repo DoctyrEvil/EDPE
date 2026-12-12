@@ -10579,8 +10579,10 @@ void pollConstantBufferSamples(ID3D11DeviceContext* context) {
         sample.buffer->Release();
         sample.buffer = nullptr;
         sample.context = nullptr;
+        // Non-pair samples never carry a pair stamp; reset it so the field reads clean. Pair
+        // samples keep their stamp until tryMotionPair consumes it (see the reject gate).
         if (sample.bind != kPairFirstSample && sample.bind != kPairSecondSample)
-            sample.pair_stamp = ~0ull; // Keep the stamp readable until tryMotionPair has consumed it.
+            sample.pair_stamp = ~0ull;
         sample.ready.store(false, std::memory_order_release);
         sample.claimed.store(false, std::memory_order_release);
     }
@@ -11166,11 +11168,17 @@ void tryMotionPair(ID3D11DeviceContext* fallback_context, unsigned long long fra
     // stamps X at the capture gate (OMSetRenderTargets) - both camera poses are then one pose,
     // and the velocity diff is runner-timing dependent.
     // The stamps live in constant_buffer_samples: pair_stamp is written by the poll thread
-    // before ready (release) and read here after ready (acquire), so the stamps need no lock;
-    // motion_camera_frames itself is never read here (the poll thread writes it unsynchronized).
-    // A rejected pair must stay rejectable: clear the pair_stamp of every PAIR CB sample that
-    // is not ready yet too, else it publishes the same duplicate stamp after the reject and a
-    // re-requested pair is rejected again. A degenerate pair must not compute: reject it and
+    // before ready (release) and read here after ready (acquire). A pair CB sample is queued
+    // only when camera_pair_sample_frames[slot] is still ~0 (capture gate), so a ready pair
+    // sample belongs to the window armed before this gate last ran. The poll thread writes
+    // pair_stamp under motion_pair_active, which this teardown clears below under seen_mutex -
+    // the same lock that serializes the capture gate, which queues pair samples only for an
+    // armed window (camera_pair_target >= 0). After the teardown no pair sample can be
+    // re-stamped, so the stamps are stable here without a lock. motion_camera_frames itself
+    // is never read here (the poll thread writes it unsynchronized).
+    // A rejected pair must stay rejectable: clear the pair_stamp of every PAIR CB sample,
+    // ready or not - a queued-but-unready sample can carry the same duplicate stamp and a
+    // re-requested pair would reject again. A degenerate pair must not compute: reject it and
     // name the cause once (EdpeLog dedupes repeats). Reset is consistent with the Present
     // cleanup teardown (:15327-family): camera_pair_target cleared with the window,
     // motion_depth_frame reset with motion_depth, all under seen_mutex because OMSetRenderTargets
@@ -14658,6 +14666,11 @@ void observeDepthStencilView(ID3D11DeviceContext* context, UINT count,
                     }
                 }
                 if (camera_pair_sample) {
+                    // Residual window, deliberate: a fresh capture bind can arm and queue a pair
+                    // CB sample after this Present's tryMotionPair rejected the duplicate-stamp
+                    // pair (the reject clears camera_pair_target, so only a re-armed window can
+                    // queue - and EDPE_RequestMotionPair arms it fresh with stamps at ~0). The
+                    // queued sample's stamp belongs to the new window, not the rejected pair.
                     auto& depth = camera_pair_depth[camera_pair_sample - kPairFirstSample];
                     if (!depth.view && !depth.staging) {
                         dsv->AddRef();
