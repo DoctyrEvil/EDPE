@@ -1682,7 +1682,7 @@ struct ConstantBufferSample {
     unsigned wait = 0;
     std::atomic<bool> claimed{false};
     std::atomic<bool> ready{false};
-    unsigned long long pair_stamp = ~0ull; // Written by the poll thread once ready; read only after ready.
+    unsigned long long pair_stamp = ~0ull; // Written by the poll thread before ready; read only after ready (acquire).
 };
 std::array<ConstantBufferSample, 9> constant_buffer_samples{}; // Snapshot, adjacent-frame, and alternate-projection probes.
 struct PipelineSample {
@@ -11160,10 +11160,11 @@ void tryMotionPair(ID3D11DeviceContext* fallback_context, unsigned long long fra
     }
     // Degenerate pair check, BEFORE the equality guard: motion_camera_frames[i] can equal
     // camera_pair_sample_frames[i] while both slots hold the SAME frame, and the equality guard
-    // below would then pass it. Reachable path: camera_pair_sample_frames[1] stamps at frame X
-    // (capture gate, OMSetRenderTargets) while the first camera CB staging readback
-    // (kPairFirstSample, queued at frame X-1) completes late and stamps pair_stamp[0] = X -
-    // both camera poses are then one pose, and the velocity diff is runner-timing dependent.
+    // below would then pass it. Reachable path: after_present is stamped when the staging sample
+    // is QUEUED (last_present_frame at queue time), not when the readback completes. A
+    // kPairFirstSample queued after last_present_frame advanced to frame X carries X, and slot 1
+    // stamps X at the capture gate (OMSetRenderTargets) - both camera poses are then one pose,
+    // and the velocity diff is runner-timing dependent.
     // The stamps live in constant_buffer_samples: pair_stamp is written by the poll thread
     // before ready (release) and read here after ready (acquire), so the stamps need no lock;
     // motion_camera_frames itself is never read here (the poll thread writes it unsynchronized).
