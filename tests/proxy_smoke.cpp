@@ -797,10 +797,56 @@ int wmain(int argc, wchar_t** argv) {
         "EDPE: context census ctx=%p device=%p OMSetRenderTargets=34 (game=34 own=0) OMSetRenderTargetsAndUnorderedAccessViews=1 (game=1 own=0) omCalls=35 dsvCalls=34 (game=34 own=0) maxDsv=256x256",
         context2, device2);
     bool passed = true;
+    bool repro_dumped = false;
     auto check = [&](bool cond, const char* name) {
         if (!cond) {
             std::fprintf(stderr, "FAILED CHECK: %s\n", name);
             passed = false;
+            // Repro log (owner review 2026-12-11): the first failure dumps the motion-decision
+            // lines from edpe.log plus the renderer name, so a CI flake is diagnosable from the
+            // job output alone. Motion lines are UTF-8 bytes; byte search is deliberate.
+            if (!repro_dumped) {
+                repro_dumped = true;
+                char renderer[128]{};
+                if (device) {
+                    DXGI_ADAPTER_DESC adapter{};
+                    HMODULE dxgi_mod = GetModuleHandleW(L"dxgi.dll");
+                    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+                    auto create_factory = reinterpret_cast<CreateFactoryFn>(
+                        dxgi_mod ? GetProcAddress(dxgi_mod, "CreateDXGIFactory1") : nullptr);
+                    IDXGIFactory1* factory1 = nullptr;
+                    if (create_factory && SUCCEEDED(create_factory(IID_PPV_ARGS(&factory1)))) {
+                        IDXGIAdapter* adapter_obj = nullptr;
+                        if (SUCCEEDED(factory1->EnumAdapters(0, &adapter_obj))) {
+                            adapter_obj->GetDesc(&adapter);
+                            adapter_obj->Release();
+                        }
+                        factory1->Release();
+                    }
+                    std::snprintf(renderer, sizeof(renderer), "%S", adapter.Description);
+                }
+                std::fprintf(stderr, "REPRO: renderer=\"%s\"\n", renderer);
+                static const char* kMotionPatterns[] = {
+                    "motion pair rejected", "currentAfterPresent", "motion grid",
+                    "camera GPU copy queued", "motion candidate", "afterPresent=",
+                };
+                for (const char* pattern : kMotionPatterns) {
+                    std::fprintf(stderr, "REPRO: matches for \"%s\":\n", pattern);
+                    const char* hit = contents;
+                    int shown = 0;
+                    while (hit && *hit && shown < 12) {
+                        hit = std::strstr(hit, pattern);
+                        if (!hit) break;
+                        const char* line = hit;
+                        while (line > contents && line[-1] != '\n') --line;
+                        const char* end = std::strchr(hit, '\n');
+                        std::fprintf(stderr, "REPRO: %.*s\n",
+                            static_cast<int>((end ? end : hit + std::strlen(hit)) - line), line);
+                        hit = end ? end + 1 : hit + std::strlen(hit);
+                        ++shown;
+                    }
+                }
+            }
         }
     };
     check(SUCCEEDED(present_result), "SUCCEEDED(present_result)");
