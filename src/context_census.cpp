@@ -1682,6 +1682,7 @@ struct ConstantBufferSample {
     unsigned wait = 0;
     std::atomic<bool> claimed{false};
     std::atomic<bool> ready{false};
+    unsigned long long pair_stamp = ~0ull; // Written by the poll thread once ready; read only after ready.
 };
 std::array<ConstantBufferSample, 9> constant_buffer_samples{}; // Snapshot, adjacent-frame, and alternate-projection probes.
 struct PipelineSample {
@@ -10546,6 +10547,10 @@ void pollConstantBufferSamples(ID3D11DeviceContext* context) {
                 if (motion_pair_active && parsed &&
                     (sample.bind == kPairFirstSample || sample.bind == kPairSecondSample)) {
                     const unsigned slot = sample.bind - kPairFirstSample;
+                    // Stamp the pair frame into the sample before publishing it; the reject gate in
+                    // tryMotionPair reads pair_stamp after ready. motion_camera_frames stays untouched:
+                    // it is read unsynchronized here, so only the poll thread may write it.
+                    sample.pair_stamp = sample.after_present;
                     motion_cameras[slot] = camera;
                     motion_camera_frames[slot] = sample.after_present;
                 }
@@ -10574,6 +10579,8 @@ void pollConstantBufferSamples(ID3D11DeviceContext* context) {
         sample.buffer->Release();
         sample.buffer = nullptr;
         sample.context = nullptr;
+        if (sample.bind != kPairFirstSample && sample.bind != kPairSecondSample)
+            sample.pair_stamp = ~0ull; // Keep the stamp readable until tryMotionPair has consumed it.
         sample.ready.store(false, std::memory_order_release);
         sample.claimed.store(false, std::memory_order_release);
     }
@@ -11149,6 +11156,62 @@ void tryMotionPair(ID3D11DeviceContext* fallback_context, unsigned long long fra
         motion_color_view.Reset();
         motion_early_color_view.Reset();
         motion_clean_color_target.Reset();
+        return;
+    }
+    // Degenerate pair check, BEFORE the equality guard: motion_camera_frames[i] can equal
+    // camera_pair_sample_frames[i] while both slots hold the SAME frame, and the equality guard
+    // below would then pass it. Reachable path: camera_pair_sample_frames[1] stamps at frame X
+    // (capture gate, OMSetRenderTargets) while the first camera CB staging readback
+    // (kPairFirstSample, queued at frame X-1) completes late and stamps pair_stamp[0] = X -
+    // both camera poses are then one pose, and the velocity diff is runner-timing dependent.
+    // The stamps live in constant_buffer_samples: pair_stamp is written by the poll thread
+    // before ready (release) and read here after ready (acquire), so the stamps need no lock;
+    // motion_camera_frames itself is never read here (the poll thread writes it unsynchronized).
+    // A rejected pair must stay rejectable: clear the pair_stamp of every PAIR CB sample that
+    // is not ready yet too, else it publishes the same duplicate stamp after the reject and a
+    // re-requested pair is rejected again. A degenerate pair must not compute: reject it and
+    // name the cause once (EdpeLog dedupes repeats). Reset is consistent with the Present
+    // cleanup teardown (:15327-family): camera_pair_target cleared with the window,
+    // motion_depth_frame reset with motion_depth, all under seen_mutex because OMSetRenderTargets
+    // and the Present cleanup mutate camera_pair_sample_frames and release camera_pair_depth
+    // under that lock. camera_pair_armed_after is NOT extended: the pair is finished, not
+    // re-armed; EDPE_RequestMotionPair queues a fresh request for the next window.
+    unsigned long long pair_stamps[2] = {~0ull, ~0ull};
+    bool stamps_ready[2] = {false, false};
+    for (const auto& sample : constant_buffer_samples) {
+        if (sample.bind != kPairFirstSample && sample.bind != kPairSecondSample) continue;
+        const unsigned slot = sample.bind - kPairFirstSample;
+        if (sample.ready.load(std::memory_order_acquire)) {
+            stamps_ready[slot] = true;
+            pair_stamps[slot] = sample.pair_stamp;
+        }
+    }
+    if (stamps_ready[0] && stamps_ready[1] && pair_stamps[0] == pair_stamps[1]) {
+        wchar_t message[128];
+        swprintf_s(message,
+            L"EDPE: motion candidate pair rejected (same-frame camera stamps %llu, present=%llu)",
+            pair_stamps[0], frame);
+        EdpeLog(message);
+        std::lock_guard lock(seen_mutex);
+        motion_pair_active = false;
+        camera_pair_target = -1;
+        camera_pair_sample_frames = {~0ull, ~0ull};
+        camera_pair_bind_frame = ~0ull;
+        camera_pair_bind_count = 0;
+        motion_camera_frames = {~0ull, ~0ull};
+        gpu_camera_pair = {};
+        motion_depth.Reset();
+        motion_depth_view.Reset();
+        motion_depth_frame = ~0ull;
+        for (auto& sample : camera_pair_depth) {
+            if (sample.view) sample.view->Release();
+            if (sample.staging) sample.staging->Release();
+            sample = {};
+        }
+        for (auto& sample : constant_buffer_samples) {
+            if (sample.bind == kPairFirstSample || sample.bind == kPairSecondSample)
+                sample.pair_stamp = ~0ull;
+        }
         return;
     }
     if (camera_pair_sample_frames[0] == ~0ull ||
