@@ -12,9 +12,9 @@ Authoritative technical roadmap for **EDPE (Elite Dangerous Performance Enhanced
 
 Add modern temporal reconstruction, Frame Generation, and low-latency pacing to Elite Dangerous without depending on native Cobra engine support:
 
-- **Temporal Upscaling & Anti-Aliasing:** NVIDIA DLAA / DLSS SR, AMD FSR 3.1.2 (D3D11), Native D3D11 TAA / TAAv2, AMD FSR 4.1.2 *(by DoctorEvil)*, DittoSR 0.7.0 *(native D3D11 SM 5.0)*, and Intel XeSS 3.0.2 *(DP4a verified; XMX on Intel Arc awaiting hardware check)* *(shipped, Phases 7–11 & 16)*; NVIDIA DLSS-NR *(Phase 18)*.
+- **Temporal Upscaling, Anti-Aliasing & G-Buffer / Neural Rendering:** NVIDIA DLAA / DLSS SR, AMD FSR 3.1.2 (D3D11), Native D3D11 TAA / TAAv2, AMD FSR 4.1.2 *(by DoctorEvil)*, DittoSR 0.7.0 *(native D3D11 SM 5.0)*, and Intel XeSS 3.0.2 *(DP4a verified; XMX on Intel Arc awaiting hardware check)* *(shipped, Phases 7–11 & 16)*; Neural Rendering (`DLSS-NR`) & G-Buffer Reconstruction *(Phase 18)*.
 - **Frame Generation (via D3D11/D3D12 interop):** AMD FSR Frame Generation *(verified)*; NVIDIA Streamline DLSS-G *(verified, capability-gated; Multi Frame Generation on Blackwell awaiting hardware check)*.
-- **Low Latency:** NVIDIA Reflex (On / On+Boost) and AMD Anti-Lag / Anti-Lag 2 — standalone and coupled with FG *(Phase 17)*.
+- **Low Latency, Frame Pacing & Stability:** Native D3D11 Flip Model (`PRES-01`), `SetMaximumFrameLatency` queue control (`PLAT-03`), VRR-aware `FrameLimiter` + loading stand-down, F7 0.1% Low / jitter / queue telemetry, NVIDIA Reflex (NVAPI D3D11 + Streamline `sl.reflex`/`sl.pcl`), AMD Anti-Lag 2 (DX11/DX12), and D3D12-only Intel XeLL research *(Phase 17)*.
 - **Ecosystem & Optimization Tracks:** Proxy chaining (`[Proxy] ChainDxgiDll` prototype shipped) and ReShade / EDHM / 3Dmigoto compatibility *(Phase 19)*; internal CPU/GPU/VRAM Waves 1–4 & `station_opt` hangar culling *(shipped)*; game-side D3D11/DXGI optimization backlog (`docs/elite_dangerous_optimization_roadmap.md`).
 
 Rendering-only scope: never modify gameplay, networking, or anti-cheat behavior.
@@ -62,7 +62,7 @@ flowchart TD
 ### Key Vendor-Neutral Contracts
 - **Upscaling (`src/temporal_inputs.h`, `src/upscaler_backend.h`):** `TemporalFrameInputs`, `UpscalerBackend` (`None`, `NvidiaDlss`, `AmdFsr` [3.1.2 / 4.1.2 provider], `Taa`, `BasicTaa`, `DittoSr`, `IntelXess`), `UpscaleMode` (`Native`, `NativeAA`, `Quality`, `Balanced`, `Performance`, `UltraPerformance`), `IUpscalerBackend`, `UpscalerManager`.
 - **Frame Generation (`src/fg_backend.h`):** Strictly decoupled from `UpscalerBackend` so cross-vendor SR + FG (e.g. DLSS SR + AMD FSR FG) works whenever vendor capabilities allow. Core types: `FrameGenerationBackend` (`Off`, `AmdFsrFg`, `NvidiaDlssG`), `FrameGenerationInputs` (bridged D3D12 `hudlessColor`, `packedUiColorAndAlpha` / 3-layer UI, `depth`, `motionVectors`, camera matrices, monotonic `frameIndex`, `isPauseOrMenu`), `IFrameGenerationBackend`, `FrameGenerationManager`.
-- **Low Latency (Phase 17):** `ILatencyBackend` decoupling NVIDIA Reflex (NvAPI / Streamline) and AMD Anti-Lag / Anti-Lag 2 from hooks.
+- **Low Latency & Pacing (Phase 17):** Proposed `ILatencyBackend` (`latency_backend.h`) + `LatencyManager` (`latency_manager.h` / `latency_manager.cpp`) decoupling NVIDIA Reflex (NVAPI D3D11 / Streamline `sl.reflex`), AMD Anti-Lag 2 (DX11 / DX12), and Intel XeLL (D3D12-only, P2) from Cobra hooks, arbitrated with `FrameLimiter` (`src/frame_limiter.h` / `src/frame_limiter.cpp`) under a single-owner zero-double-sleep state machine.
 - **Control Surface (`src/ui.cpp`, `src/perf_overlay.cpp`):** Dear ImGui (`F5` settings panel, `F7` real-time telemetry HUD). Unsupported options are capability-gated and greyed out with explanations.
 
 ---
@@ -106,83 +106,94 @@ Additional shipped subsystems beyond the original 16 phases:
 
 ---
 
-### Phase 17 — Low-Latency Framework (NVIDIA Reflex & AMD Anti-Lag / Anti-Lag 2)
+### Phase 17 — Low-Latency, Frame Pacing & Stability
 Reference: `docs/phase-17-low-latency-framework-research.md`.
 
-Eliminates the 2–3 frame D3D11/driver render queue in GPU-bound scenes (starports, settlements, asteroid belts, Conflict Zones) both **standalone** (Native/DLAA/DLSS/FSR/XeSS/TAA) and **coupled with Frame Generation**.
+Eliminates the 2–3 frame D3D11/driver render queue, DWM composition copies, and frametime microstutters across both **standalone D3D11 (`No-FG`)** and **Frame Generation (`FSR-FG`, `DLSS-G`)**, while preserving strict fail-open behavior on Windows 10/11 and Linux/Proton.
 
-- **NVIDIA Reflex (`NvidiaReflexBackend`):**
-  - Native D3D11 via NvAPI (`NvAPI_D3D_SetSleepMode`, `NvAPI_D3D_Sleep`, `NvAPI_D3D_SetLatencyMarker`); delegate to `sl.reflex` when Streamline DLSS-G is active.
-  - Modes: `Off`, `On` (sleep pacing before input sampling), `On + Boost` (max GPU clock pinning).
-  - Markers: `SIMULATION_START` (message pump), `INPUT_SAMPLE` (prior to mouse/KB/DirectInput/RawInput polling), `SIMULATION_END`, `RENDER_SUBMIT_START`, `RENDER_SUBMIT_END`, `PRESENT_START`, `PRESENT_END`. Dispatch `NvAPI_D3D_Sleep` before `SIMULATION_START`/`INPUT_SAMPLE`.
-  - Optional 16×16 white flash box on left click for NVIDIA Reflex Analyzer / LDAT.
-- **AMD Anti-Lag / Anti-Lag 2 (`AmdAntiLagBackend`):**
-  - Driver-level Anti-Lag (ADLX) and Anti-Lag 2 SDK (`amd_anti_lag.h` / `amdAntiLag2SetLatencyMarker`, native D3D11 & D3D12).
-  - Modes: `Off`, `Anti-Lag`, `Anti-Lag 2`.
-- **Vendor-Neutral Interface (`ILatencyBackend`):**
-  ```cpp
-  enum class LatencyMode { Off, On, OnBoost, AntiLag2 };
-  enum class LatencyMarker {
-      SimulationStart, SimulationEnd, InputSample,
-      RenderSubmitStart, RenderSubmitEnd, PresentStart, PresentEnd
-  };
-  struct LatencyTelemetry {
-      float gameToRenderLatencyMs, simToPresentLatencyMs, renderSubmitLatencyMs, driverQueueLatencyMs;
-      bool reflexAvailable, antiLagAvailable, antiLag2Available;
-  };
-  class ILatencyBackend {
-  public:
-      virtual ~ILatencyBackend() = default;
-      virtual bool Initialize(ID3D11Device* device) = 0;
-      virtual void Shutdown() = 0;
-      virtual bool SetMode(LatencyMode mode) = 0;
-      virtual void SetMarker(LatencyMarker marker, uint64_t frameId) = 0;
-      virtual void Sleep() = 0;
-      virtual LatencyTelemetry GetTelemetry() = 0;
-  };
-  ```
-- **Detection, Config & UI:** Auto-detect adapter PCI vendor (`0x10DE` / `0x1002` / `0x8086`), grey out unsupported vendor modes, fail open on SDK/driver errors. Persist in `edpe.ini` (`[Latency] Mode=1`, `FlashIndicator=0`). Display latency metrics in `F5` UI and status indicator (`Reflex: BOOST` / `Anti-Lag 2`) in `F7` HUD.
-- **Optional D3D11 Flip Model Upgrade (`edpe.ini` `[Latency] D3D11FlipModel`):** Upgrade Cobra's borderless/windowed BitBlt swapchain (`R8G8B8A8_UNORM`, `SampleDesc.Count == 1`) in `src/dxgi_observer.cpp` to `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` so Windows 10 / LTSC (and Win11 without Windowed Optimizations) promote borderless presentation to **Independent Flip** bypassing DWM even when Frame Generation is off. Preserve `ALLOW_TEARING` across `ResizeBuffers`, guard `DXGI_PRESENT_ALLOW_TEARING` against fullscreen (`GetFullscreenState == TRUE`) and `DXGI_PRESENT_TEST`, bypass under `renderdoc.dll` and Wine/Proton, and fail open to the original swapchain descriptor on error.
+- **Shipped Foundations (Verified in `v0.9.0`):**
+  - Asynchronous post-`Present` hybrid CPU Game FPS limiter (`src/frame_limiter.h` / `src/frame_limiter.cpp`, `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + spin-wait, `[FrameLimiter] GameFpsLimit`).
+  - Streamline `sl.reflex` + `sl.pcl` coupled to DLSS-G (`src/nvidia_sl_fg_backend.cpp`, `[FrameGeneration] ReflexBoost`) with `FrameLimiter` mutual exclusion (`src/dxgi_observer.cpp`).
+  - D3D12 Flip-model proxy presenter with `ALLOW_TEARING` and MPO Independent Flip when FG is active (`src/d3d12_presenter.h` / `src/d3d12_presenter.cpp`).
+  - 360-sample 1% Low FPS telemetry in `F7` HUD (`src/perf_overlay.h` / `src/perf_overlay.cpp`).
+
+- **Phased Implementation Plan (`17.1` → `17.5`):**
+  1. **Phase 17.1 (`P0`) — Swapchain & Queue Foundation (`PRES-01`, `PLAT-03`):**
+     - Opt-in native D3D11 Flip Model upgrade (`[Latency] D3D11FlipModel=0|1`, `FlipBufferCount=2|3`) in `src/dxgi_observer.cpp` and `src/d3d11_proxy.cpp` (plus hooking `IDXGISwapChain1::Present1`) for Borderless `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `ALLOW_TEARING` / MPO Independent Flip when FG is Off. Guarded against Exclusive Fullscreen (`GetFullscreenState`), `DXGI_PRESENT_TEST`, `renderdoc.dll`, and Wine/Proton; fails open to the unmodified descriptor on error.
+     - Fallback `IDXGIDevice1::SetMaximumFrameLatency` control (`[Latency] MaxFrameLatency=0|1|2|3`, Windows-only) capturing `cobraLatency_` at init and restoring it automatically whenever disabled or when Reflex, Anti-Lag 2, or FG activates.
+  2. **Phase 17.2 (`P0`) — Pacing Hardening, VRR Auto-Cap & F7 Telemetry:**
+     - Add loading-screen / occluded stand-down (`[FrameLimiter] StandDownOnLoading=1`) and VRR-aware auto-cap (`[FrameLimiter] VrrAutoCap=0|1`, formula `R - R^2 / 3600`, divided by FG multiplier `M` when FG is active) to `src/frame_limiter.h` / `src/frame_limiter.cpp`.
+     - Implement the single-owner **Pacing Ownership State Machine** (proposed `latency_manager.h` / `latency_manager.cpp`) guaranteeing zero double-sleep across `No-FG`, `FSR-FG`, and `DLSS-G`.
+     - Extend `PerfTracker` (`src/perf_overlay.h` / `src/perf_overlay.cpp`) with a 1000-sample 15 Hz ring for **0.1% Low FPS**, **p99 frametime**, **jitter (ms)**, active Flip/Latency badge, and optional vendor queue/PCL breakdown.
+  3. **Phase 17.3 (`P0`) — Vendor-Neutral `ILatencyBackend` & Standalone D3D11 SDKs (`PRES-02`):**
+     - Introduce proposed `ILatencyBackend` (`latency_backend.h`: `initialize(ID3D11Device*, ID3D12Device*)`, `configure(LatencyMode, maxFpsCap, fgActive)`, `sleep(nextFrameId)`, `setMarker(LatencyMarker, frameId)`, `queryTelemetry()`).
+     - **NVIDIA Reflex D3D11:** Dynamic `nvapi64.dll` (`NvAPI_D3D_SetSleepMode`, `NvAPI_D3D_Sleep`, `NvAPI_D3D_SetLatencyMarker`, `NvAPI_D3D_GetLatency`), `On` / `On + Boost`, markers across `dxgi_observer.cpp`, `dinput_proxy.h`/`input_hook.cpp` (deduplicated `InputSample`), and `context_census.cpp` (`RenderSubmitStart` at first primary 3D `cb1` latch), plus `DEV=1` `FlashIndicator` for FLM/LDAT.
+     - **AMD Anti-Lag 2 D3D11:** MIT header-only `ffx_antilag2_dx11.h` (`atidxx64.dll` dynamic query, `Update(ctx, enabled, maxFPS)`, `Alt+Shift+L` OSD, fail-open on pre-RDNA / Linux DXVK).
+  4. **Phase 17.4 (`P1`) — FG-Coupled D3D12 Latency, Interop Stutter Audit & Opt-In Waitable SwapChain:**
+     - **AMD Anti-Lag 2 DX12:** `ffx_antilag2_dx12.h` in `AmdFsrFgBackend` (`maxFPS=0` due to `AntiLag2-SDK#3`, keeping `FrameLimiter` as FPS-cap owner; `MarkEndOfFrameRendering` before FG dispatch; DXGI private-data binding so FSR SDK 2.4+ owns `SetFrameGenFrameType`).
+     - **Streamline Unification:** Route `InputSample` into `slPCLSetMarker` and surface `slReflexGetState` (`sl::ReflexState::frameReport[64]`) in F7 HUD.
+     - **Interop & Stutter Hardening:** Coalesce `FgRuntime` resize `waitAllGpuIdle()` stalls, audit `D3D11D3D12Bridge::cpuWaitCount()`, investigate the ~175 ms FG-enable DWM transient (`src/fg_integration.cpp`), and optionally add Borderless-only `[Latency] WaitableSwapChain=0|1` (finite `1000 ms` timeout, blocks Exclusive Fullscreen, skipped during FG/Reflex).
+  5. **Phase 17.5 (`P2 / Research`) — Intel XeLL (`libxell.dll`, D3D12-Only):**
+     - Capability-gated D3D12-only `IntelXeLLBackend` when `D3D11D3D12Bridge` has an active `ID3D12Device` (XeSS 3.0.2 / FSR FG); permanently hidden/disabled in pure No-FG D3D11 mode.
+
+- **Acceptance Criteria & Compatibility:**
+  - Single-owner pacing invariant holds across all live `No-FG` / `FSR-FG` / `DLSS-G` / `V-Sync` / `VRR` / `Alt-Tab` / loading transitions with zero double-sleep, zero `DXGI_ERROR_INVALID_CALL`, and zero deadlocks.
+  - PresentMon confirms `Hardware: Independent Flip` / `Hardware Composed: Independent Flip` under `PRES-01`, `RenderQueue <= 1` under `PLAT-03`, and `< 3 ms` `osRenderQueueMs` under `PRES-02` in GPU-bound starports/settlements.
+  - All new `[Latency]` and `[FrameLimiter]` options default to fail-open (`Off`) and preserve `[FrameGeneration] ReflexBoost` and `[FrameLimiter] GameFpsLimit` backward compatibility; covered by unit tests (`d3d11_flip_model_test`, `max_frame_latency_test`, `frame_limiter_test`, `pacing_arbitration_test`, `perf_overlay_metrics_test`, `latency_backend_test`).
 
 ---
 
-### Phase 18 — NVIDIA DLSS-NR (Neural Rendering / Ray Reconstruction)
+### Phase 18 — Neural Rendering (DLSS-NR) & G-Buffer Reconstruction
 Reference: `docs/phase-18-nvidia-dlss-rr-research.md`.
 
-- **Goal:** Prototype `NVSDK_NGX_Feature_RayReconstruction` (via NGX or D3D12/Streamline bridge) to replace handcrafted temporal/spatial denoisers for specular reflections and ambient lighting alongside SR.
-- **Required Cobra Discovery:** Isolate G-Buffer view/world surface normals, roughness/specular material targets, and noisy radiance targets (SSR / ambient lighting) during the deferred pass, paired with DSV #2 depth, motion vectors, jitter, camera matrices, and exposure.
-- **Validation & Fallback:** Verify cleaner reflections on cockpit canopies, planetary ice/water, and station interiors; fail open to standard DLSS SR / DLAA whenever G-Buffer targets or Tensor Core support are unavailable.
+- **Goal:** Leverage Cobra's verified 4-MRT G-Buffer (`RTV0..3`, `DSV #2`, `SceneCbLayout` 5360/5376B) through a vendor-neutral `GBufferFrameInputs` layer to improve specular stability and temporal reconstruction across **all GPUs** (Windows & Linux/Proton), while preparing clean 3D/G-Buffer inputs for official **NVIDIA DLSS-NR (DLSS 5 — 3D-Guided Neural Rendering, `sl.dlss_nr`)** once its public SDK ships.
+- **Explicitly Rejected (No-DXR Raster Fit):** **NVIDIA DLSS-RR (`nvngx_dlssd.dll` / `sl.dlss_d.dll`)**, **AMD FSR Ray Regeneration 1.2.1 (`amd_fidelityfx_denoiser_dx12.dll`)**, legacy `ffx_denoiser`, **NVIDIA NRD** (proprietary license, pre-lighting demodulated only), and **Intel OIDN** are rejected — ray-tracing denoisers make no sense on Cobra's purely rasterized D3D11 pipeline.
+- **Phased Execution Plan (`18.1` → `18.3`):**
+  1. **Phase 18.1 (`P0`) — Read-Only G-Buffer & DXBC Verification:** Disassemble Cobra Pass 23–24 deferred-lighting shaders to confirm exact `RTV0` albedo/metalness, `RTV1` normal unpacking, and `RTV2` roughness linearization; verify zero HUD/canopy contamination via `DEV=1` `F5 -> Debug -> Debug View`.
+  2. **Phase 18.2 (`P0`/`P1`) — Cross-Vendor Native D3D11 G-Buffer Enhancements:** Ship G-Buffer-guided reactive/specular masking (`18.2a`, `<= 0.15 ms` at 1440p, enhancing `OutReactive` for DLSS SR, FSR 3.1.2/4.1.2, XeSS 3.0.2, DittoSR, and TAAv2) and evaluate pre-lighting Geometric Specular Anti-Aliasing (`18.2b`, Tokuyoshi/Kaplanyan projected-space roughness variance filter on `RTV2`, `<= 0.20 ms` at 1440p), both `vkd3d-shader`-compliant.
+  3. **Phase 18.3 (`P1`/`P2`, User-Staged Community Libs → Official SDK) — NVIDIA DLSS-NR (`sl.dlss_nr`, DLSS 5):** Integrate via `D3D11D3D12Bridge` + Streamline (`sl::PreferenceFlags::eUseManualHooking`) + verified `GBufferFrameInputs`, initially loading NR libraries dynamically from **user-staged community repositories/libraries** (never bundled in git or release zips; strict fail-open) until official public NVIDIA SDK binaries ship.
+- **Acceptance & Fail-Open:** All G-Buffer hooks remain strictly vendor-neutral and fail open to existing upscalers (`DLSS SR` / `FSR` / `XeSS` / `DittoSR` / `TAAv2`) whenever G-Buffer latches or optional vendor DLLs are unavailable.
 
 ---
 
 ### Phase 19 — Third-Party Mod & Ecosystem Compatibility
 Reference: `docs/phase-19-mod-compatibility-research.md`.
 
-Ensure seamless co-existence with **ReShade**, **EDHM (3Dmigoto)**, **RTSS**, **Special K**, and **Steam/Discord** overlays.
+Ensure seamless co-existence with **EDHM-UI / 3Dmigoto**, **ReShade (v5/v6)**, **Special K**, **RTSS**, **Steam / Discord / NVIDIA / AMD overlays**, and **Linux / Proton (DXVK, MangoHud, vkBasalt, Gamescope)** across both `No-FG` (Phase 17 Low Latency) and `FG-Active` (`D3D12ProxyPresenter`).
 
-- **Proxy DLL Chaining (`edpe.ini` `[Proxy]`):**
-  - `[Proxy] ChainDxgiDll` is implemented and forwards DXGI exports to a named chained wrapper (e.g. `dxgi_reshade.dll`), failing open to `system32\dxgi.dll`.
-  - Remaining: auto-discovery (`ReShade64.dll`, `dxgi_reshade.dll`, `d3d11_edhm.dll`) and `D3D11CreateDevice*` chaining diagnostics.
-- **Critical Pipeline Order:**
+- **Shipped Foundations (Verified in `v0.9.0`):**
+  - `[Proxy] ChainDxgiDll` (`resolveBackendDxgi()` in `src/dxgi_proxy.cpp`, `LoadChainedOrSystemDll()` in `src/system_dll.h`) with self-load protection and fail-open fallback to `System32\dxgi.dll`.
+  - Structural frosted-backdrop DXBC detection (`isFrostedBackdropPixelShader()` in `src/dxbc_fanout.h`) and 16 VS-only + 28 paired `(vsHash, psHash)` HUD rules (`src/context_census.cpp`, `src/ui_layer.cpp`).
+- **Critical Pipeline Order (`No-FG` vs. `FG-Active`):**
   ```mermaid
   flowchart TD
-      Scene["Low-Res 3D Scene"] --> Latch["EDPE Latch (Color, DSV #2, CB0, Jitter)"]
-      Latch --> EDHM["EDHM / 3Dmigoto Cockpit & HUD Shaders"]
-      EDHM --> Recon["EDPE Temporal Reconstruction (DLSS / FSR / XeSS / TAA)"]
-      Recon --> UIComp["EDPE UiCompositePass (Native-Res HUD)"]
-      UIComp --> ReShade["ReShade Post-Processing"]
-      ReShade --> Overlays["EDPE ImGui + ReShade / RTSS Overlays"]
-      Overlays --> Present["IDXGISwapChain::Present"]
+      Scene["Low-Res 3D Scene + DSV #2"] --> EDHM["Optional EDHM / 3Dmigoto (ChainD3D11Dll)"]
+      EDHM --> Recon["EDPE Temporal Reconstruction (DLSS / FSR / XeSS / DittoSR / TAAv2)"]
+      Recon --> UIComp["EDPE 3-Layer UiLayer (Native-Res HUD)"]
+      UIComp --> Branch{"Frame Generation Active?"}
+      Branch -- "No-FG" --> ReShade["Optional ReShade64.dll (ChainDxgiDll, Post-Upscale)"]
+      ReShade --> Present11["D3D11 Present (BitBlt / Phase 17.1 Flip Model) + Single-Owner Pacing"]
+      Branch -- "FG-Active" --> Bridge["D3D11D3D12Bridge + FgUiPackPass -> FSR FG / DLSS-G"]
+      Bridge --> Present12["D3D12ProxyPresenter (EDPE_FgOverlay, System dxgi.dll) + D3D12/Vulkan Overlays"]
   ```
-  - **ReShade must run post-upscale** (pre-upscale bloom/grain/LUT corrupts temporal history). Document DSV #2 reversed-Z depth alignment for ReShade's Generic Depth add-on.
-- **EDHM / 3Dmigoto Resiliency:** Avoid brittle single PS hashes for HUD classification; combine RT format/bind order, depth-stencil & blend states, constant-buffer layout, and optional user hash wildcards so custom cockpit themes stay crisp at native resolution.
-- **Cooperative Input & Diagnostics:** Standard `WndProc` subclassing (`SetWindowLongPtrW`/`CallWindowProcW`) preserving ReShade (`Home`), EDHM (`F11`), and flight controls. Detect loaded modules (`ReShade64.dll`, `d3d11.dll`/3Dmigoto, `RTSSHooks64.dll`, `SpecialK64.dll`, `gameoverlayrenderer64.dll`, `DiscordHook64.dll`) and report chaining/hook-order status in `F5` UI and `edpe.log`.
+  - **ReShade must run post-upscale** (pre-upscale bloom/grain/LUT corrupts temporal history). Under active FG, `D3D12ProxyPresenter` skips D3D11 `Present` and bypasses `ChainDxgiDll` safely (Windows ReShade + FG requires Phase 19.4 Add-on bridge; on Linux/Proton, `vkBasalt` runs post-DXVK/vkd3d-proton in both `No-FG` and `FG`).
+- **Phased Implementation Plan (`19.1` → `19.4`):**
+  1. **Phase 19.1 (`P0`) — Proxy Hardening, Cooperative `d3d11.dll` Forwarding & `nvapi64.dll` Isolation:**
+     - Add `[Proxy] ReShadeDisableLoadingCheck=1` before `LoadChainedOrSystemDll()`, opt-in `[Proxy] AutoDiscoverProxy=0|1`, and fail-open `DXGIDeclareAdapterRemovalSupport` forwarding.
+     - Add `[Proxy] ChainD3D11Dll=Auto|Off|<path>` in `src/d3d11_proxy.cpp` so outer `D3D11CreateDevice*` calls forward to local `d3d11.dll` (fixing the silent EDHM/3Dmigoto bypass) while inner calls (`t_d3d11CreateDepth > 1`) resolve `System32\d3d11.dll`.
+     - Pin Phase 17.3 NVAPI Reflex to `LoadSystemDll(L"nvapi64.dll")` (avoiding 3Dmigoto's local `nvapi64.dll` wrapper) and add runtime module scanning (`F5` status + `--- Mod Ecosystem ---` in `edpe.log`, Special K Flip/Waitable stand-down, RTSS/Special K pacing warnings).
+  2. **Phase 19.2 (`P0`) — EDHM Tier-1 Context-Gated VS Fallback:**
+     - Unify HUD shader matching between `src/context_census.cpp` and `src/ui_layer.cpp`, and arm `[HUD] EdhmCompatMode=Auto|Force|Off` (allowing `VS-only` fallback on paired HUD VS hashes only when Pass 35 HDR HUD phase is latched and `DepthWriteMask == ZERO`).
+  3. **Phase 19.3 (`P1`) — `VIS-04` Structural HUD Matcher, Diagnostics & Allowlists:**
+     - Add `[HUD] StructuralHudMatch=1` (state-based HUD checks + resolution-independent `renderW/8` blurred `t0` frosted-backdrop exclusion), read-only `d3dx.ini` diagnostics, `[HUD] CustomPixelShaders` / `CustomVertexShaders`, `DEV=1` Pass 35 unmatched shader capture, and documented Linux/Proton `WINEDLLOVERRIDES` / `vkBasalt` / `MangoHud` workflows.
+  4. **Phase 19.4 (`P2 / Research`) — ReShade v6 Add-on Bridge for FG & Depth Interop:**
+     - Optional `.addon64` companion using `reshade::api::effect_runtime` to run ReShade effects and `Home` menu cleanly alongside `D3D12ProxyPresenter` FG and expose `DSV #2`.
 
 ---
 
 ### Game-Side Optimization Backlog (`docs/elite_dangerous_optimization_roadmap.md`)
 Tracks prioritized D3D11/DXGI fixes and pipeline optimizations beyond the shipped Waves 1–4 internal optimizations, `station_opt`, `flare_stab.h`, and `tonemap_dither.h`:
-- **`P0` Quick Wins:** `PRES-01` (Native D3D11 Flip Model when FG is Off), `PRES-02` (Standalone D3D11 Low Latency / Phase 17A), `PLAT-03` (`SetMaximumFrameLatency` fallback).
+- **`P0` Quick Wins:** `PRES-01` (Native D3D11 Flip Model when FG is Off), `PRES-02` (Standalone D3D11 Low Latency / Phase 17.3), `PLAT-03` (`SetMaximumFrameLatency` fallback).
 - **`P1` High Impact:** `VIS-04` (hash-resilient EDHM HUD detection), `VIS-01` (post-sRGB TPDF dithering on >8-bit targets), `VIS-02` (Pass 06 shadow atlas precision), `GPU-01`/`GPU-02` (settlement/concourse pass simplification & extended state filtering), `PLAT-01`/`PLAT-02` (Linux/Proton DXVK VRAM & live interop profiling).
 - **`P2` Research Needed:** `VIS-03` (orbit lines), `GPU-03`/`GPU-04` (env probe/radar amortization & upload stall audit), `PRES-03` (optional 10-bit SDR swapchain).
 
@@ -195,4 +206,4 @@ Tracks prioritized D3D11/DXGI fixes and pipeline optimizations beyond the shippe
 - `docs/shared-temporal-inputs.md`, `docs/elite-input-conventions.md`, `docs/nvidia-dlaa-input-contract.md`, `docs/amd-fsr-input-contract.md` — temporal input contracts.
 - `docs/taa-v2-architecture.md`, `docs/runtime-subsystems-and-config.md`, `docs/linux-proton-and-renderdoc-research.md` — TAAv2, runtime subsystems, `edpe.ini` reference, and Wine/Proton/RenderDoc notes.
 - `docs/v0.8.2-optimizations.md`, `docs/elite_dangerous_optimization_roadmap.md`, `docs/game_update_checklist.md` — optimization audit, game-side backlog, and Elite patch update checklist.
-- `docs/roadmap-research-overview.md` & `docs/phase-13`..`phase-19-*-research.md` — interop, FG, XeSS, low latency, DLSS-NR, and mod compatibility research.
+- `docs/roadmap-research-overview.md` & `docs/phase-13`..`phase-19-*-research.md` — interop, FG, XeSS, low latency, Phase 18 DLSS-NR / G-Buffer reconstruction, and mod compatibility research.

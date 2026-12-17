@@ -1,5 +1,6 @@
 #include "ui.h"
 #include "log.h"
+#include "plugin_host.h"
 #include "context_census.h"
 #include "ui_layer.h"
 #include "upscaler_backend.h"
@@ -113,7 +114,7 @@ struct UiState {
     ImFont* font_proggy_forever = nullptr;
     edpe::ui_theme::FontSet fonts{};
     edpe::UiBlurPass blur_pass{};
-    int active_tab = 0; // 0=Upscaling & FPS, 1=HUD & Visuals, 2=Appearance, 3=Tuning (DEV), 4=Debug
+    int active_tab = 0; // 0=Upscaling & FPS, 1=HUD & Visuals, 2=Appearance, 3=Tuning (DEV), 4=Debug, 5=Plugins
     char drawer_filter[128]{};
     int builder_scope = 0; // 0=Both, 1=Menu, 2=HUD
     std::vector<TextureCaptureRequest> pending_captures;
@@ -230,7 +231,7 @@ bool UiProcessInput(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
         wparam == VK_F7 && !(lparam & (1LL << 30))) {
         cfg.showPerfOverlay = !cfg.showPerfOverlay;
         cfg.save();
-        EdpeLog(cfg.showPerfOverlay ? L"EDPE: F7 pressed — Performance HUD enabled" : L"EDPE: F7 pressed — Performance HUD disabled");
+        EdpeLog(cfg.showPerfOverlay ? L"EDPE: F7 pressed - Performance HUD enabled" : L"EDPE: F7 pressed - Performance HUD disabled");
         return true;
     }
     if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == VK_F7) return true;
@@ -1570,6 +1571,7 @@ bool initializeUi(IDXGISwapChain* swap_chain) {
     if (context1) context1->Release();
     if (device1) device1->Release();
     edpe::UpscalerManager::instance().initialize(ui.device, ui.context);
+    edpe::PluginHost::instance().loadAll(ui.imgui);
     if (edpe::isRunningInEliteProcess()) {
         edpe::installInputHooks();
     }
@@ -2014,16 +2016,17 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
             // Tab definitions (Tuning strictly omitted when !cfg.devMode)
             struct TabItem { int id; const char* label; };
-            static constexpr TabItem kTabsAll[5] = {
+            static constexpr TabItem kTabsAll[6] = {
                 { 0, "Upscaling & FPS" },
                 { 1, "HUD & Visuals" },
                 { 2, "Appearance" },
                 { 3, "Tuning" },
                 { 4, "Debug" },
+                { 5, "Plugins" },
             };
-            TabItem visibleTabs[5]{};
+            TabItem visibleTabs[6]{};
             int tabCount = 0;
-            for (int i = 0; i < 5; ++i) {
+            for (int i = 0; i < 6; ++i) {
                 if (kTabsAll[i].id == 3 && !cfg.devMode) continue;
                 visibleTabs[tabCount++] = kTabsAll[i];
             }
@@ -2806,7 +2809,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             cfg.frameGenBackend = fgIdx;
                             fgRt.applyConfig(cfg.frameGenBackend, cfg.frameGenMultiplier,
                                              cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
-                                             cfg.frameGenReflexBoost);
+                                             cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
                             cfg.save();
                             edpe::PerfTracker::instance().updateCachedStats();
                         }
@@ -2821,13 +2824,44 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
 
                         if (cfg.frameGenBackend == 2) {
+                            const char* dlssgPresetItems[] = {
+                                "Preset A (Standard)",
+                                "Preset B (UI Recomposition)",
+                                "Preset C (FG Lite - Default)"
+                            };
+                            int dlssgPresetIdx = static_cast<int>(edpe::sanitizeDlssgPreset(cfg.frameGenDlssgPreset)) - 1;
+                            if (ImGui::Combo("DLSS-G Preset", &dlssgPresetIdx, dlssgPresetItems, IM_ARRAYSIZE(dlssgPresetItems))) {
+                                cfg.frameGenDlssgPreset = dlssgPresetIdx + 1;
+                                fgRt.applyConfig(cfg.frameGenBackend, cfg.frameGenMultiplier,
+                                                 cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
+                                                 cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
+                                cfg.save();
+                                edpe::PerfTracker::instance().updateCachedStats();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Preset C (FG Lite - Default): Uses lighter candidate blending for faster Frame Generation and lower latency (disables UI Recomposition).\n"
+                                "Preset B (UI Recomposition): Interpolates HUD and 3D scene separately for cleaner UI edges.\n"
+                                "Preset A (Standard): Standard DLSS-G model without UI Recomposition or FG Lite.\n"
+                                "Note: An explicit NVIDIA App Frame Generation Model Preset override takes priority over EDPE.");
+
+                            const edpe::DlssgPreset activeDlssgPreset =
+                                edpe::sanitizeDlssgPreset(static_cast<int>(fgTel.dlssgPreset));
+                            if (fgTel.active && cfg.frameGenDlssgPreset == 3 && !fgTel.dlssgPresetHookInstalled) {
+                                ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
+                                ImGui::TextWrapped("Preset C hook unavailable; running Preset A / driver default.");
+                                ImGui::PopStyleColor();
+                            } else {
+                                ImGui::TextDisabled("Active DLSS-G Preset: Preset %s",
+                                    edpe::dlssgPresetLetter(activeDlssgPreset));
+                            }
+
                             const uint32_t maxExtra = fgTel.maxFramesToGenerate > 0 ? fgTel.maxFramesToGenerate : 1u;
                             if (maxExtra > 1) {
                                 int maxMult = static_cast<int>((std::min)(4u, 1u + maxExtra));
                                 if (sliderInt("Frame Multiplier", &cfg.frameGenMultiplier, 2, maxMult, "%dx", mStyle, uiScale)) {
                                     fgRt.applyConfig(cfg.frameGenBackend, cfg.frameGenMultiplier,
                                                      cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
-                                                     cfg.frameGenReflexBoost);
+                                                     cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
                                     cfg.save();
                                 }
                             } else {
@@ -2841,7 +2875,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             if (toggleSwitch("Dynamic MFG", &cfg.frameGenDynamicMfg, mStyle.useSwitches, mStyle, uiScale)) {
                                 fgRt.applyConfig(cfg.frameGenBackend, cfg.frameGenMultiplier,
                                                  cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
-                                                 cfg.frameGenReflexBoost);
+                                                 cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
                                 cfg.save();
                             }
                             if (cfg.frameGenDynamicMfg && fgTel.dynamicMfgSupported) {
@@ -2849,7 +2883,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                     if (cfg.frameGenDynamicTargetFps < 0.0f) cfg.frameGenDynamicTargetFps = 0.0f;
                                     fgRt.applyConfig(cfg.frameGenBackend, cfg.frameGenMultiplier,
                                                      cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
-                                                     cfg.frameGenReflexBoost);
+                                                     cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
                                     cfg.save();
                                 }
                             }
@@ -2858,7 +2892,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             if (toggleSwitch("NVIDIA Reflex + Boost (Streamline)", &cfg.frameGenReflexBoost, mStyle.useSwitches, mStyle, uiScale)) {
                                 fgRt.applyConfig(cfg.frameGenBackend, cfg.frameGenMultiplier,
                                                  cfg.frameGenDynamicMfg, cfg.frameGenDynamicTargetFps,
-                                                 cfg.frameGenReflexBoost);
+                                                 cfg.frameGenReflexBoost, cfg.frameGenDlssgPreset);
                                 cfg.save();
                             }
                         }
@@ -4029,6 +4063,57 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
                     }
                     endCard(mStyle, uiScale);
+                }
+            }
+
+            if ((!isDrawer && ui.active_tab == 5) || (isDrawer && ui.drawer_filter[0] == '\0')) {
+                const auto& loadedPlugins = edpe::PluginHost::instance().plugins();
+                ImGui::TextColored(pal.textSecondary, "Loaded plugins: %zu", loadedPlugins.size());
+                ImGui::Spacing();
+                if (loadedPlugins.empty()) {
+                    ImGui::TextWrapped("No EDPE plugins loaded. Place compatible plugin DLLs in the edpe_plugins\\ folder next to dxgi.dll and restart the game.");
+                } else {
+                    for (const auto& p : loadedPlugins) {
+                        const std::string header = p.name + " v" + p.version + "##plugin_" + p.name;
+                        if (ImGui::CollapsingHeader(header.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+                            ImGui::Indent(8.0f * uiScale);
+                            ImGui::TextColored(pal.textMuted, "Status: Active (EDPE Plugin ABI v%u)", EDPE_PLUGIN_ABI_VERSION);
+                            if (p.onImGuiTabEx) {
+                                static const EdpeUiApi kPluginUiApi{
+                                    EDPE_UI_API_VERSION_V2,
+                                    [](const char* text) {
+                                        if (text) ImGui::TextUnformatted(text);
+                                    },
+                                    [](const char* text) {
+                                        if (text) ImGui::TextDisabled("%s", text);
+                                    },
+                                    []() { ImGui::Separator(); },
+                                    []() { ImGui::SameLine(); },
+                                    [](const char* label) {
+                                        return label ? ImGui::Button(label) : false;
+                                    },
+                                    [](const char* label, bool* value) {
+                                        return (label && value) ? ImGui::Checkbox(label, value) : false;
+                                    },
+                                    [](const char* label, float* value, float minVal, float maxVal, const char* fmt) {
+                                        return (label && value) ? ImGui::SliderFloat(label, value, minVal, maxVal, fmt ? fmt : "%.2f") : false;
+                                    },
+                                    [](const char* label, int* currentItem, const char* const* items, int itemsCount) {
+                                        return (label && currentItem && items && itemsCount > 0)
+                                                ? ImGui::Combo(label, currentItem, items, itemsCount)
+                                                : false;
+                                    },
+                                    [](bool disabled) { ImGui::BeginDisabled(disabled); },
+                                    []() { ImGui::EndDisabled(); },
+                                };
+                                p.onImGuiTabEx(&kPluginUiApi);
+                            } else if (p.onImGuiTab) {
+                                p.onImGuiTab();
+                            }
+                            ImGui::Unindent(8.0f * uiScale);
+                            ImGui::Spacing();
+                        }
+                    }
                 }
             }
 
