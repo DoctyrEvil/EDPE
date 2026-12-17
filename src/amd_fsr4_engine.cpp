@@ -2,11 +2,13 @@
 #include "fsr4_logic.h"
 
 #include "d3d12_bridge.h"
+#include "motion_pass.h"
 #include "d3d_compile_flags.h"
 #include "log.h"
 
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
+#include "shader_cache.h"
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -126,7 +128,7 @@ std::wstring widenUtf8(const std::string& text) {
 
 void ffxMessageToLog(uint32_t type, const wchar_t* message) {
     wchar_t buf[512]{};
-    std::swprintf(buf, 512, L"EDPE FSR4: [ffx %ls] %ls",
+    std::swprintf(buf, 512, L"EDPE FFX: [%ls] %ls",
                   type == FFX_API_MESSAGE_TYPE_ERROR ? L"error" : L"warning", message ? message : L"");
     EdpeLog(buf);
 }
@@ -137,19 +139,51 @@ struct Fsr4Slot {
     SharedBridgeTexture motion;
     SharedBridgeTexture output;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> depthUav;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depthSrv;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> motionUav;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motionSrv;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outputSrv;
 };
+
+bool canDirectCopyDepthTex(ID3D11Texture2D* depthTex, uint32_t width, uint32_t height) {
+    if (!depthTex || width == 0 || height == 0) return false;
+    D3D11_TEXTURE2D_DESC d{};
+    depthTex->GetDesc(&d);
+    return d.Width == width && d.Height == height &&
+           d.MipLevels == 1 && d.ArraySize == 1 && d.SampleDesc.Count == 1 &&
+           (d.Format == DXGI_FORMAT_R32_FLOAT ||
+            d.Format == DXGI_FORMAT_R32_TYPELESS ||
+            d.Format == DXGI_FORMAT_D32_FLOAT);
+}
 
 // The shared textures rest in COMMON between uses. For the dispatch FSR reads color, depth and motion and writes
 // output; `forDispatch` false returns all four to COMMON.
 void transitionSlot(ID3D12GraphicsCommandList* cl, Fsr4Slot& slot, bool forDispatch) {
+    if (!cl) return;
     constexpr D3D12_RESOURCE_STATES kCommon = D3D12_RESOURCE_STATE_COMMON;
     constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     constexpr D3D12_RESOURCE_STATES kWrite = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    for (ID3D12Resource* input : {slot.color.d3d12.Get(), slot.depth.d3d12.Get(), slot.motion.d3d12.Get()}) {
-        D3D11D3D12Bridge::transitionResource(cl, input, forDispatch ? kCommon : kRead, forDispatch ? kRead : kCommon);
+    D3D12_RESOURCE_BARRIER barriers[4]{};
+    UINT count = 0;
+    auto push = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        if (!res || before == after) return;
+        D3D12_RESOURCE_BARRIER& b = barriers[count++];
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        b.Transition.pResource = res;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = before;
+        b.Transition.StateAfter = after;
+    };
+    const D3D12_RESOURCE_STATES inBefore = forDispatch ? kCommon : kRead;
+    const D3D12_RESOURCE_STATES inAfter = forDispatch ? kRead : kCommon;
+    push(slot.color.d3d12.Get(), inBefore, inAfter);
+    push(slot.depth.d3d12.Get(), inBefore, inAfter);
+    push(slot.motion.d3d12.Get(), inBefore, inAfter);
+    push(slot.output.d3d12.Get(), forDispatch ? kCommon : kWrite, forDispatch ? kWrite : kCommon);
+    if (count > 0) {
+        cl->ResourceBarrier(count, barriers);
     }
-    D3D11D3D12Bridge::transitionResource(cl, slot.output.d3d12.Get(), forDispatch ? kCommon : kWrite,
-                                         forDispatch ? kWrite : kCommon);
 }
 
 } // namespace
@@ -181,6 +215,10 @@ struct Fsr4Engine::Impl {
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> ownDepthSrv;
     ID3D11Texture2D* ownDepthSrvSource = nullptr;
     unsigned evalCount = 0;
+    bool allowZeroCopyOutput = false;
+    bool lastEvalZeroCopy = false;
+    uint32_t lastOutputSlot = UINT32_MAX;
+    uint64_t lastDoneFenceValue = 0;
 
     void setError(const wchar_t* msg) {
         // Log only when the message changes so a persistent failure does not flood edpe.log.
@@ -268,7 +306,7 @@ struct Fsr4Engine::Impl {
     bool ensureDepthShader() {
         if (depthCs) return true;
         Microsoft::WRL::ComPtr<ID3DBlob> blob, errors;
-        HRESULT hr = D3DCompile(kDepthConvertCs, sizeof(kDepthConvertCs) - 1, "edpe_fsr4_depth", nullptr, nullptr,
+        HRESULT hr = edpe::compileShaderCached(kDepthConvertCs, sizeof(kDepthConvertCs) - 1, "edpe_fsr4_depth", nullptr, nullptr,
                                 "main", "cs_5_0", d3dCompileOptFlags(), 0, &blob, &errors);
         if (FAILED(hr)) { setErrorF(L"depth convert shader compile failed", hr); return false; }
         hr = device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &depthCs);
@@ -288,11 +326,18 @@ struct Fsr4Engine::Impl {
         destroyContext();
         for (auto& s : slots) {
             s.depthUav.Reset();
+            s.depthSrv.Reset();
+            s.motionUav.Reset();
+            s.motionSrv.Reset();
+            s.outputSrv.Reset();
             s.color.reset();
             s.depth.reset();
             s.motion.reset();
             s.output.reset();
         }
+        lastEvalZeroCopy = false;
+        lastOutputSlot = UINT32_MAX;
+        lastDoneFenceValue = 0;
         renderW = renderH = outputW = outputH = 0;
         colorFmt = motionFmt = outputFmt = DXGI_FORMAT_UNKNOWN;
     }
@@ -314,9 +359,21 @@ struct Fsr4Engine::Impl {
         for (auto& s : slots) {
             if (!bridge.createSharedTexture(in.renderWidth, in.renderHeight, cf, D3D11_BIND_SHADER_RESOURCE, s.color) ||
                 !bridge.createSharedTexture(in.renderWidth, in.renderHeight, DXGI_FORMAT_R32_FLOAT,
-                                            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, s.depth) ||
-                !bridge.createSharedTexture(in.renderWidth, in.renderHeight, mf, D3D11_BIND_SHADER_RESOURCE, s.motion) ||
-                !bridge.createSharedTexture(in.outputWidth, in.outputHeight, of,
+                                            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, s.depth)) {
+                setError(L"failed to create shared textures (format or UAV not supported for D3D12 sharing)");
+                destroyResources();
+                return false;
+            }
+            bool motionHasUav = bridge.createSharedTexture(
+                in.renderWidth, in.renderHeight, mf,
+                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, s.motion);
+            if (!motionHasUav &&
+                !bridge.createSharedTexture(in.renderWidth, in.renderHeight, mf, D3D11_BIND_SHADER_RESOURCE, s.motion)) {
+                setError(L"failed to create shared textures (format or UAV not supported for D3D12 sharing)");
+                destroyResources();
+                return false;
+            }
+            if (!bridge.createSharedTexture(in.outputWidth, in.outputHeight, of,
                                             D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, s.output)) {
                 setError(L"failed to create shared textures (format or UAV not supported for D3D12 sharing)");
                 destroyResources();
@@ -324,6 +381,12 @@ struct Fsr4Engine::Impl {
             }
             const HRESULT hr = device->CreateUnorderedAccessView(s.depth.d3d11.Get(), nullptr, &s.depthUav);
             if (FAILED(hr)) { setErrorF(L"CreateUnorderedAccessView(depth) failed", hr); destroyResources(); return false; }
+            device->CreateShaderResourceView(s.depth.d3d11.Get(), nullptr, &s.depthSrv);
+            if (motionHasUav) {
+                device->CreateUnorderedAccessView(s.motion.d3d11.Get(), nullptr, &s.motionUav);
+            }
+            device->CreateShaderResourceView(s.motion.d3d11.Get(), nullptr, &s.motionSrv);
+            device->CreateShaderResourceView(s.output.d3d11.Get(), nullptr, &s.outputSrv);
         }
 
         ffxCreateBackendDX12Desc backend{};
@@ -418,7 +481,8 @@ struct Fsr4Engine::Impl {
     // Checks the inputs, makes the persistent resources match them and fetches the D3D11.4 context. On failure it
     // sets the error and returns false. `depthSrv` is the shader view of the game's depth.
     bool prepareFrame(ID3D11DeviceContext* context, const TemporalFrameInputs& in, ID3D11Texture2D* dest,
-                      ID3D11ShaderResourceView*& depthSrv, Microsoft::WRL::ComPtr<ID3D11DeviceContext4>& ctx4) {
+                      ID3D11ShaderResourceView*& depthSrv, bool& directDepthCopy,
+                      Microsoft::WRL::ComPtr<ID3D11DeviceContext4>& ctx4) {
         const wchar_t* reason = nullptr;
         if (!in.isValid(&reason)) { setError(reason ? reason : L"invalid temporal inputs"); return false; }
         if (!in.color || !in.motionVectors) { setError(L"color or motion vector texture missing"); return false; }
@@ -440,9 +504,16 @@ struct Fsr4Engine::Impl {
         }
         if (colorDesc.SampleDesc.Count != 1 || destDesc.SampleDesc.Count != 1) { setError(L"multisampled texture"); return false; }
 
-        depthSrv = depthSrvFor(in);
-        if (!depthSrv) { setError(L"depth shader resource view unavailable"); return false; }
-        if (!ensureDepthShader()) return false;
+        directDepthCopy = canDirectCopyDepthTex(in.depth, in.renderWidth, in.renderHeight);
+        if (!directDepthCopy) {
+            depthSrv = depthSrvFor(in);
+            if (!depthSrv) { setError(L"depth shader resource view unavailable"); return false; }
+            if (!ensureDepthShader()) return false;
+        } else {
+            depthSrv = nullptr;
+        }
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> keepInDepth(in.depth);
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> keepInMotion(in.motionVectors);
         if (!ensureResources(in, colorDesc, motionDesc, destDesc)) return false;
 
         if (FAILED(context->QueryInterface(IID_PPV_ARGS(&ctx4)))) { setError(L"ID3D11DeviceContext4 unavailable"); return false; }
@@ -491,9 +562,17 @@ struct Fsr4Engine::Impl {
     // D3D11 side: copies color and motion into the slot's shared textures and converts depth to R32_FLOAT with a small
     // compute pass. All of it executes before the fence signal in submitAfterD3D11Signal.
     void fillSharedInputs(ID3D11DeviceContext* context, const TemporalFrameInputs& in, Fsr4Slot& slot,
-                          ID3D11ShaderResourceView* depthSrv) {
+                          ID3D11ShaderResourceView* depthSrv, bool directDepthCopy) {
         context->CopyResource(slot.color.d3d11.Get(), in.color);
-        context->CopyResource(slot.motion.d3d11.Get(), in.motionVectors);
+        if (in.motionVectors != slot.motion.d3d11.Get()) {
+            context->CopyResource(slot.motion.d3d11.Get(), in.motionVectors);
+        }
+        if (directDepthCopy) {
+            if (in.depth != slot.depth.d3d11.Get()) {
+                context->CopyResource(slot.depth.d3d11.Get(), in.depth);
+            }
+            return;
+        }
         {
             // Preserve the compute state the game or EDPE may have bound.
             Microsoft::WRL::ComPtr<ID3D11ComputeShader> prevCs;
@@ -527,10 +606,14 @@ struct Fsr4Engine::Impl {
     // One frame: validates the inputs, copies them into the slot's shared textures, dispatches FSR 4 on the D3D12
     // queue and copies the result into `dest`. Returns false, with an error message, without touching `dest`.
     bool evaluate(ID3D11DeviceContext* context, const TemporalFrameInputs& in, ID3D11Texture2D* dest) {
+        lastEvalZeroCopy = false;
         if (!ready) return false;
         ID3D11ShaderResourceView* depthSrv = nullptr;
+        bool directDepthCopy = false;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext4> ctx4;
-        if (!prepareFrame(context, in, dest, depthSrv, ctx4)) return false;
+        if (!prepareFrame(context, in, dest, depthSrv, directDepthCopy, ctx4)) return false;
+
+        bridge.waitSlotExternalWaitsOnD3D11(ctx4.Get(), bridge.nextAllocatorSlot());
 
         uint32_t slotIndex = 0;
         ID3D12GraphicsCommandList* cl = bridge.beginCommandList(slotIndex);
@@ -538,13 +621,19 @@ struct Fsr4Engine::Impl {
         Fsr4Slot& slot = slots[slotIndex];
 
         if (!recordDispatch(cl, slot, in)) return false;
-        fillSharedInputs(context, in, slot, depthSrv);
+        fillSharedInputs(context, in, slot, depthSrv, directDepthCopy);
 
         const uint64_t done = bridge.submitAfterD3D11Signal(ctx4.Get(), slotIndex);
         if (done == 0) { setError(L"bridge submit failed"); return false; }
         if (!bridge.waitOnD3D11(ctx4.Get(), done)) { setError(L"D3D11 wait on D3D12 fence failed"); return false; }
 
-        context->CopyResource(dest, slot.output.d3d11.Get());
+        lastOutputSlot = slotIndex;
+        lastDoneFenceValue = done;
+        if (allowZeroCopyOutput && slot.outputSrv) {
+            lastEvalZeroCopy = true;
+        } else {
+            context->CopyResource(dest, slot.output.d3d11.Get());
+        }
         resetPending = false;
         ++evalCount;
         if (evalCount == 1) {
@@ -572,13 +661,7 @@ bool Fsr4Engine::initialize(ID3D11Device* device) {
     if (!impl_->loadDlls()) return false;
 
     // Use the side-loaded Agility SDK runtime if D3D12\D3D12Core.dll is staged next to the proxy.
-    std::wstring agilityDir;
-    const auto dir = moduleDirectory() / L"D3D12";
-    std::error_code ec;
-    if (std::filesystem::exists(dir / L"D3D12Core.dll", ec)) {
-        agilityDir = dir.wstring();
-        if (agilityDir.back() != L'\\') agilityDir += L'\\';
-    }
+    const std::wstring agilityDir = D3D11D3D12Bridge::stagedAgilitySdkDir();
     if (!impl_->bridge.initialize(device, agilityDir.empty() ? nullptr : agilityDir.c_str())) {
         impl_->setError(L"D3D11/D3D12 bridge initialization failed");
         return false;
@@ -633,6 +716,78 @@ void Fsr4Engine::resetHistory() {
     if (impl_) impl_->resetPending = true;
 }
 
+void Fsr4Engine::setAllowZeroCopyOutput(bool allow) {
+    if (impl_) impl_->allowZeroCopyOutput = allow;
+}
+
+bool Fsr4Engine::wasLastEvalZeroCopy() const {
+    return impl_ && impl_->lastEvalZeroCopy && impl_->lastOutputSlot < D3D11D3D12Bridge::kAllocatorCount;
+}
+
+ID3D11Texture2D* Fsr4Engine::latestOutputTexture() const {
+    if (!wasLastEvalZeroCopy()) return nullptr;
+    return impl_->slots[impl_->lastOutputSlot].output.d3d11.Get();
+}
+
+ID3D11ShaderResourceView* Fsr4Engine::latestOutputSrv() const {
+    if (!wasLastEvalZeroCopy()) return nullptr;
+    return impl_->slots[impl_->lastOutputSlot].outputSrv.Get();
+}
+
+bool Fsr4Engine::acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+                                              uint32_t renderW,
+                                              uint32_t renderH,
+                                              MotionPassExternalOutputs* out) {
+    if (!impl_ || !out || !ctx4 || !impl_->ready || !impl_->upscaleCtx ||
+        impl_->renderW != renderW || impl_->renderH != renderH ||
+        impl_->motionFmt != DXGI_FORMAT_R16G16_FLOAT) {
+        return false;
+    }
+    const uint32_t slotIdx = impl_->bridge.nextAllocatorSlot();
+    const Fsr4Slot& slot = impl_->slots[slotIdx];
+    if (!slot.motion.d3d11 || !slot.motionUav || !slot.motionSrv ||
+        !slot.depth.d3d11 || !slot.depthUav || !slot.depthSrv) {
+        return false;
+    }
+    if (!impl_->bridge.waitSlotOnD3D11(ctx4, slotIdx)) {
+        return false;
+    }
+    out->motionTex = slot.motion.d3d11.Get();
+    out->motionUav = slot.motionUav.Get();
+    out->motionSrv = slot.motionSrv.Get();
+    out->depthTex = slot.depth.d3d11.Get();
+    out->depthUav = slot.depthUav.Get();
+    out->depthSrv = slot.depthSrv.Get();
+    return true;
+}
+
+bool Fsr4Engine::getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const {
+    if (!out || !impl_ || !impl_->ready ||
+        impl_->lastOutputSlot >= D3D11D3D12Bridge::kAllocatorCount) {
+        return false;
+    }
+    ID3D12Device* dev12 = impl_->bridge.d3d12Device();
+    const Fsr4Slot& slot = impl_->slots[impl_->lastOutputSlot];
+    if (!dev12 || !slot.output.isValid()) return false;
+    out->d3d12Device = dev12;
+    out->slot = impl_->lastOutputSlot;
+    out->doneFence = impl_->bridge.d12ToD11Fence12();
+    out->doneFenceValue = impl_->lastDoneFenceValue;
+    out->motionD3D11 = slot.motion.d3d11.Get();
+    out->motionD3D12 = slot.motion.d3d12.Get();
+    out->depthD3D11 = slot.depth.d3d11.Get();
+    out->depthD3D12 = slot.depth.d3d12.Get();
+    out->outputD3D11 = slot.output.d3d11.Get();
+    out->outputD3D12 = slot.output.d3d12.Get();
+    return true;
+}
+
+void Fsr4Engine::recordSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) {
+    if (impl_) {
+        impl_->bridge.recordSlotExternalFence(slot, fence, value);
+    }
+}
+
 #else // FSR 4 support not compiled in: inert stub so callers need no #if.
 
 struct Fsr4Engine::Impl {
@@ -649,6 +804,13 @@ const wchar_t* Fsr4Engine::lastError() const { return impl_ ? impl_->error : L""
 const char* Fsr4Engine::providerVersion() const { return ""; }
 bool Fsr4Engine::evaluate(ID3D11DeviceContext*, const TemporalFrameInputs&, ID3D11Texture2D*) { return false; }
 void Fsr4Engine::resetHistory() {}
+void Fsr4Engine::setAllowZeroCopyOutput(bool) {}
+bool Fsr4Engine::wasLastEvalZeroCopy() const { return false; }
+ID3D11Texture2D* Fsr4Engine::latestOutputTexture() const { return nullptr; }
+ID3D11ShaderResourceView* Fsr4Engine::latestOutputSrv() const { return nullptr; }
+bool Fsr4Engine::acquireSharedMotionDepthSlot(ID3D11DeviceContext4*, uint32_t, uint32_t, MotionPassExternalOutputs*) { return false; }
+bool Fsr4Engine::getLatestBridgeFrameOutputs(BridgeFrameOutputs*) const { return false; }
+void Fsr4Engine::recordSlotExternalFence(uint32_t, ID3D12Fence*, uint64_t) {}
 
 #endif
 

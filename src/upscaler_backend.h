@@ -2,6 +2,8 @@
 
 #include "temporal_inputs.h"
 #include "taa_pass.h"
+#include "dittosr_pass.h"
+#include "intel_xess_engine.h"
 #include "sharpen_pass.h"
 
 
@@ -12,7 +14,13 @@
 #include <string>
 #include <wrl/client.h>
 
+struct ID3D11DeviceContext4;
+struct ID3D12Fence;
+
 namespace edpe {
+
+struct BridgeFrameOutputs;
+struct MotionPassExternalOutputs;
 
 // Diagnostics collected for each evaluation cycle (AGENTS.md diagnostics requirement).
 struct UpscalerDiagnostics {
@@ -47,6 +55,7 @@ public:
 
     virtual bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) = 0;
     virtual void shutdown() = 0;
+    virtual void releaseResources() {}
 
     virtual bool evaluate(ID3D11DeviceContext* context,
         const TemporalFrameInputs& inputs,
@@ -58,6 +67,15 @@ public:
     virtual unsigned recommendedJitterPhaseCount(unsigned configuredBasePhases,
         uint32_t renderWidth, uint32_t renderHeight,
         uint32_t outputWidth, uint32_t outputHeight) const;
+
+    virtual bool acquireSharedMotionDepthSlot(ID3D11DeviceContext4* /*ctx4*/,
+        uint32_t /*renderWidth*/,
+        uint32_t /*renderHeight*/,
+        MotionPassExternalOutputs* /*out*/) {
+        return false;
+    }
+    virtual bool getLatestBridgeFrameOutputs(BridgeFrameOutputs* /*out*/) const { return false; }
+    virtual void recordBridgeSlotExternalFence(uint32_t /*slot*/, ID3D12Fence* /*fence*/, uint64_t /*value*/) {}
 };
 
 // Null / Bypass backend: performs original game output without temporal reconstruction.
@@ -102,6 +120,7 @@ public:
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void shutdown() override;
+    void releaseResources() override;
 
     bool evaluate(ID3D11DeviceContext* context,
         const TemporalFrameInputs& inputs,
@@ -140,6 +159,7 @@ public:
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void shutdown() override;
+    void releaseResources() override;
 
     bool evaluate(ID3D11DeviceContext* context,
         const TemporalFrameInputs& inputs,
@@ -166,11 +186,22 @@ public:
     bool isFsr4Running() const;
     // The startup probe succeeded: this GPU and AMD's runtime offer a 4.x provider (selectable in the menu).
     bool isFsr4Capable() const;
+    bool isFsr4ProbeAttempted() const;
     // The provider that actually runs now, e.g. "FSR 4.1.2", "FSR 3.1.2", or "FSR 3.1.2 (FSR 4 unavailable)".
     std::string describeProvider() const;
     const wchar_t* fsr4LastError() const;
     // The adapter is not an AMD GPU, so FSR 4 was not probed (fsr4LastError() says which GPU).
     bool isFsr4VendorBlocked() const;
+    void setFsr4AllowZeroCopyOutput(bool allow);
+    bool wasLastEvalFsr4ZeroCopy() const;
+    ID3D11Texture2D* latestFsr4OutputTexture() const;
+    ID3D11ShaderResourceView* latestFsr4OutputSrv() const;
+    bool acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+        uint32_t renderWidth,
+        uint32_t renderHeight,
+        MotionPassExternalOutputs* out) override;
+    bool getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const override;
+    void recordBridgeSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) override;
 
 private:
     bool tryInitFsr4();
@@ -198,6 +229,7 @@ public:
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void shutdown() override;
+    void releaseResources() override;
 
     bool evaluate(ID3D11DeviceContext* context,
         const TemporalFrameInputs& inputs,
@@ -253,6 +285,7 @@ public:
 
     bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void shutdown() override;
+    void releaseResources() override;
 
     bool evaluate(ID3D11DeviceContext* context,
         const TemporalFrameInputs& inputs,
@@ -283,6 +316,92 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cachedMotionSrv_;
 };
 
+// Native Direct3D 11 DittoSR 0.7.0 temporal upscaling backend (Native AA & Super Resolution).
+class DittoSrUpscalerBackend : public IUpscalerBackend {
+public:
+    UpscalerBackend backendType() const override { return UpscalerBackend::DittoSr; }
+    const wchar_t* name() const override { return L"DittoSR"; }
+
+    bool isAvailable() const override;
+    const wchar_t* unavailableReason() const override;
+
+    bool isModeSupported(UpscaleMode mode) const override;
+
+    bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
+    void shutdown() override;
+    void releaseResources() override;
+
+    bool evaluate(ID3D11DeviceContext* context,
+        const TemporalFrameInputs& inputs,
+        ID3D11RenderTargetView* destinationRtv,
+        ID3D11Texture2D* destinationTexture) override;
+
+    void resetHistory() override;
+
+    unsigned recommendedJitterPhaseCount(unsigned configuredBasePhases,
+        uint32_t renderWidth, uint32_t renderHeight,
+        uint32_t outputWidth, uint32_t outputHeight) const override;
+
+    void setSettings(const DittoSrSettings& settings) { pass_.setSettings(settings); }
+    const DittoSrSettings& getSettings() const { return pass_.getSettings(); }
+    void setCallerRestoresState(bool restores) { callerRestoresState_ = restores; }
+
+private:
+    DittoSrPass pass_;
+    ID3D11Device* device_ = nullptr;
+    bool callerRestoresState_ = false;
+};
+
+// Intel XeSS Super Resolution & Native AA backend (D3D11->D3D12 bridge via libxess.dll).
+class IntelUpscalerBackend : public IUpscalerBackend {
+public:
+    UpscalerBackend backendType() const override { return UpscalerBackend::IntelXess; }
+    const wchar_t* name() const override { return L"Intel XeSS"; }
+
+    bool isAvailable() const override;
+    const wchar_t* unavailableReason() const override;
+
+    bool isModeSupported(UpscaleMode mode) const override;
+
+    bool initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
+    void shutdown() override;
+    void releaseResources() override { engine_.releaseResources(); }
+
+    bool evaluate(ID3D11DeviceContext* context,
+        const TemporalFrameInputs& inputs,
+        ID3D11RenderTargetView* destinationRtv,
+        ID3D11Texture2D* destinationTexture) override;
+
+    void resetHistory() override;
+
+    unsigned recommendedJitterPhaseCount(unsigned configuredBasePhases,
+        uint32_t renderWidth, uint32_t renderHeight,
+        uint32_t outputWidth, uint32_t outputHeight) const override;
+
+    std::string describeProvider() const { return engine_.providerLabel(); }
+    bool ensureBridgeReady() { return engine_.ensureBridgeReady(); }
+    void setAllowZeroCopyOutput(bool allow) { engine_.setAllowZeroCopyOutput(allow); }
+    bool wasLastEvalZeroCopy() const { return engine_.wasLastEvalZeroCopy(); }
+    ID3D11Texture2D* latestOutputTexture() const { return engine_.latestOutputTexture(); }
+    ID3D11ShaderResourceView* latestOutputSrv() const { return engine_.latestOutputSrv(); }
+    bool acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+        uint32_t renderWidth,
+        uint32_t renderHeight,
+        MotionPassExternalOutputs* out) override {
+        return engine_.acquireSharedMotionDepthSlot(ctx4, renderWidth, renderHeight, out);
+    }
+    bool getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const override {
+        return engine_.getLatestBridgeFrameOutputs(out);
+    }
+    void recordBridgeSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value) override {
+        engine_.recordSlotExternalFence(slot, fence, value);
+    }
+
+private:
+    IntelXessEngine engine_;
+    ID3D11Device* device_ = nullptr;
+};
+
 // Central coordinator for temporal upscaling in EDPE.
 // Manages backend selection, mode configuration, fail-open fallback, and diagnostics.
 class UpscalerManager {
@@ -311,6 +430,7 @@ public:
     bool isFsr4Available() const;
     const wchar_t* getFsr4UnavailableReason() const;
     std::string describeAmdProvider() const { return amdBackend_.describeProvider(); }
+    std::string describeIntelProvider() const { return intelBackend_.describeProvider(); }
 
     bool isReconstructionActive() const {
         return currentBackendType_ != UpscalerBackend::None && currentMode_ != UpscaleMode::Native;
@@ -350,6 +470,8 @@ public:
     void setTaaOutputFormat(DXGI_FORMAT fmt) { taaBackend_.setPreferredOutputFormat(fmt); }
     void setTaaSettings(const TaaSettings& settings) { taaBackend_.setSettings(settings); }
     const TaaSettings& getTaaSettings() const { return taaBackend_.getSettings(); }
+    void setDittoSrSettings(const DittoSrSettings& settings) { dittoSrBackend_.setSettings(settings); }
+    const DittoSrSettings& getDittoSrSettings() const { return dittoSrBackend_.getSettings(); }
     ID3D11Texture2D* getTaaLatestOutputTexture() const {
         return (currentBackendType_ == UpscalerBackend::BasicTaa)
             ? basicTaaBackend_.latestOutputTexture() : taaBackend_.latestOutputTexture();
@@ -366,6 +488,31 @@ public:
         return (currentBackendType_ == UpscalerBackend::BasicTaa)
             ? basicTaaBackend_.latestDisplaySrv() : taaBackend_.latestDisplaySrv();
     }
+    void setBridgeZeroCopyAllowed(bool allow) {
+        amdBackend_.setFsr4AllowZeroCopyOutput(allow);
+        intelBackend_.setAllowZeroCopyOutput(allow);
+    }
+    bool wasLastEvalBridgeZeroCopy() const {
+        if (currentBackendType_ == UpscalerBackend::AmdFsr) return amdBackend_.wasLastEvalFsr4ZeroCopy();
+        if (currentBackendType_ == UpscalerBackend::IntelXess) return intelBackend_.wasLastEvalZeroCopy();
+        return false;
+    }
+    ID3D11Texture2D* getBridgeLatestOutputTexture() const {
+        if (currentBackendType_ == UpscalerBackend::AmdFsr) return amdBackend_.latestFsr4OutputTexture();
+        if (currentBackendType_ == UpscalerBackend::IntelXess) return intelBackend_.latestOutputTexture();
+        return nullptr;
+    }
+    ID3D11ShaderResourceView* getBridgeLatestOutputSrv() const {
+        if (currentBackendType_ == UpscalerBackend::AmdFsr) return amdBackend_.latestFsr4OutputSrv();
+        if (currentBackendType_ == UpscalerBackend::IntelXess) return intelBackend_.latestOutputSrv();
+        return nullptr;
+    }
+    bool acquireSharedMotionDepthSlot(ID3D11DeviceContext4* ctx4,
+        uint32_t renderWidth,
+        uint32_t renderHeight,
+        MotionPassExternalOutputs* out);
+    bool getLatestBridgeFrameOutputs(BridgeFrameOutputs* out) const;
+    void recordBridgeSlotExternalFence(uint32_t slot, ID3D12Fence* fence, uint64_t value);
 
     void requestReset() { pendingReset_ = true; }
 
@@ -403,6 +550,8 @@ private:
     AmdUpscalerBackend amdBackend_;
     TaaUpscalerBackend taaBackend_;
     BasicTaaUpscalerBackend basicTaaBackend_;
+    DittoSrUpscalerBackend dittoSrBackend_;
+    IntelUpscalerBackend intelBackend_;
     SharpenPass sharpenPass_;
 
     struct GpuTimingSlot {
@@ -420,7 +569,7 @@ private:
     std::atomic<bool> telemetryStatusEnabled_{false};
 
     // Per-backend async GPU timing for evaluateBackend (indexed by UpscalerBackend value).
-    static constexpr size_t kBackendCount = 5;
+    static constexpr size_t kBackendCount = 7;
     struct BackendTiming {
         GpuTimingSlot slot;
         float lastMs = 0.0f;

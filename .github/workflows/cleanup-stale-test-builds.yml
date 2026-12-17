@@ -1,0 +1,633 @@
+name: Cleanup Stale Test Builds & Branches
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      max_age_days:
+        description: 'Delete expired test-builds assets and merged branches older than this many days'
+        type: string
+        required: false
+        default: '7'
+      dry_run:
+        description: 'List expired assets and merged branches without deleting them'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: cleanup-stale-test-builds
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Prune Expired Test Builds
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Delete expired assets from test-builds release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG_NAME: test-builds
+          MAX_AGE_DAYS: ${{ inputs.max_age_days || '7' }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          python3 - <<'PY'
+          from datetime import datetime, timedelta, timezone
+          import json
+          import os
+          import subprocess
+          import sys
+
+
+          def gh_api(endpoint: str, *, method: str = "GET", paginate: bool = False) -> subprocess.CompletedProcess[str]:
+              cmd = ["gh", "api"]
+              if method != "GET":
+                  cmd.extend(["-X", method])
+              if paginate:
+                  cmd.extend(["--paginate", "--slurp"])
+              cmd.append(endpoint)
+              return subprocess.run(cmd, capture_output=True, text=True)
+
+
+          def parse_timestamp(raw: str) -> datetime:
+              return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+          def md_escape(value: str) -> str:
+              return value.replace("|", "\\|").replace("\n", " ").strip()
+
+
+          def write_summary(lines: list[str]) -> None:
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write("\n".join(lines) + "\n")
+
+
+          def main() -> int:
+              repo = os.environ["REPO"]
+              tag = os.environ.get("TAG_NAME", "test-builds")
+              dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+
+              try:
+                  max_age_days = float(os.environ.get("MAX_AGE_DAYS", "7"))
+              except ValueError:
+                  print(f"::error::Invalid max_age_days: {os.environ.get('MAX_AGE_DAYS')!r}", file=sys.stderr)
+                  return 1
+              if max_age_days <= 0:
+                  print(f"::error::max_age_days must be positive, got {max_age_days}", file=sys.stderr)
+                  return 1
+
+              now = datetime.now(timezone.utc)
+              cutoff = now - timedelta(days=max_age_days)
+              mode_badge = " _(Dry Run)_" if dry_run else ""
+
+              rel_proc = gh_api(f"repos/{repo}/releases/tags/{tag}")
+              if rel_proc.returncode != 0:
+                  err = f"{rel_proc.stderr}\n{rel_proc.stdout}"
+                  if "404" in err or "Not Found" in err:
+                      print(f"Release '{tag}' does not exist in {repo}; nothing to clean up.")
+                      write_summary([
+                          f"## Cleanup Stale Test Builds (`{tag}`){mode_badge}",
+                          "",
+                          f"Release `{tag}` does not exist — nothing to clean up.",
+                          "",
+                      ])
+                      return 0
+                  print(f"::error::Failed to fetch release '{tag}': {err.strip()}", file=sys.stderr)
+                  return 1
+
+              release = json.loads(rel_proc.stdout)
+              release_id = release["id"]
+
+              assets_proc = gh_api(f"repos/{repo}/releases/{release_id}/assets?per_page=100", paginate=True)
+              if assets_proc.returncode != 0:
+                  print(f"::error::Failed to list assets for '{tag}': {assets_proc.stderr.strip()}", file=sys.stderr)
+                  return 1
+
+              pages = json.loads(assets_proc.stdout) if assets_proc.stdout.strip() else []
+              assets = [item for page in pages for item in page]
+
+              print(f"Checking {len(assets)} asset(s) in '{tag}' (cutoff: {cutoff.isoformat()}, dry_run={dry_run})")
+
+              deleted: list[tuple[str, str, str]] = []
+              kept: list[tuple[str, str, str]] = []
+              failed: list[tuple[str, str]] = []
+
+              for asset in sorted(assets, key=lambda a: a.get("name", "")):
+                  asset_id = asset["id"]
+                  name = asset["name"]
+                  ts_raw = asset.get("updated_at") or asset.get("created_at")
+                  if not ts_raw:
+                      print(f"Keeping {name}: missing timestamp")
+                      kept.append((name, "—", "Missing timestamp"))
+                      continue
+
+                  asset_time = parse_timestamp(ts_raw)
+                  age_days = (now - asset_time).total_seconds() / 86400.0
+                  updated_fmt = asset_time.strftime("%Y-%m-%d %H:%M UTC")
+
+                  if asset_time < cutoff:
+                      if dry_run:
+                          print(f"[DRY RUN] Would delete {name} (age: {age_days:.1f}d, updated: {ts_raw})")
+                          deleted.append((name, f"{age_days:.1f}d", updated_fmt))
+                      else:
+                          print(f"Deleting expired test asset: {name} (age: {age_days:.1f}d, updated: {ts_raw})")
+                          del_proc = gh_api(f"repos/{repo}/releases/assets/{asset_id}", method="DELETE")
+                          if del_proc.returncode == 0:
+                              deleted.append((name, f"{age_days:.1f}d", updated_fmt))
+                          else:
+                              err_msg = del_proc.stderr.strip() or "Unknown error"
+                              print(f"::error::Failed to delete {name} (id={asset_id}): {err_msg}", file=sys.stderr)
+                              failed.append((name, err_msg))
+                  else:
+                      remaining_days = max(0.0, max_age_days - age_days)
+                      reason = f"Newer than {max_age_days:g}d limit ({remaining_days:.1f}d remaining)"
+                      print(f"Keeping {name} (age: {age_days:.1f}d, updated: {ts_raw})")
+                      kept.append((name, f"{age_days:.1f}d", reason))
+
+              action_col = "Would Delete" if dry_run else "Deleted"
+              summary_lines = [
+                  f"## Cleanup Stale Test Builds (`{tag}`){mode_badge}",
+                  "",
+                  f"**Max age:** `{max_age_days:g}d` · **Cutoff:** `{cutoff.strftime('%Y-%m-%d %H:%M UTC')}`",
+                  "",
+                  f"| Checked | {action_col} | Kept | Failed |",
+                  "| :---: | :---: | :---: | :---: |",
+                  f"| {len(assets)} | {len(deleted)} | {len(kept)} | {len(failed)} |",
+              ]
+
+              if deleted:
+                  summary_lines.extend([
+                      "",
+                      f"### {action_col} Assets ({len(deleted)})",
+                      "",
+                      "| Asset | Age | Last Updated |",
+                      "| :--- | ---: | :--- |",
+                  ])
+                  for name, age_str, updated_fmt in deleted:
+                      summary_lines.append(f"| `{md_escape(name)}` | {age_str} | `{updated_fmt}` |")
+
+              if kept:
+                  summary_lines.extend([
+                      "",
+                      f"### Kept Assets ({len(kept)})",
+                      "",
+                      "| Asset | Age | Reason |",
+                      "| :--- | ---: | :--- |",
+                  ])
+                  for name, age_str, reason in kept:
+                      summary_lines.append(f"| `{md_escape(name)}` | {age_str} | {md_escape(reason)} |")
+
+              if failed:
+                  summary_lines.extend([
+                      "",
+                      f"### Failed Deletions ({len(failed)})",
+                      "",
+                      "| Asset | Error |",
+                      "| :--- | :--- |",
+                  ])
+                  for name, err_msg in failed:
+                      summary_lines.append(f"| `{md_escape(name)}` | {md_escape(err_msg)} |")
+
+              if not assets:
+                  summary_lines.extend(["", f"No assets found in `{tag}`."])
+
+              summary_lines.append("")
+              write_summary(summary_lines)
+              return 1 if failed else 0
+
+
+          sys.exit(main())
+          PY
+
+  cleanup-branches:
+    name: Prune Stale Merged Branches
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Fetch all remote branches
+        run: git fetch --prune origin '+refs/heads/*:refs/remotes/origin/*'
+
+      - name: Delete branches merged more than 7 days ago
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'master' }}
+          MAX_AGE_DAYS: ${{ inputs.max_age_days || '7' }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          python3 - <<'PY'
+          from datetime import datetime, timedelta, timezone
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.parse
+
+          PROTECTED_NAMES = {"master", "main"}
+
+          OPEN_ISSUES_LINKED_BRANCHES_QUERY = """
+          query($owner: String!, $name: String!, $cursor: String) {
+            repository(owner: $owner, name: $name) {
+              issues(first: 100, states: OPEN, after: $cursor) {
+                pageInfo {
+                  hasNextPage
+                  endCursor
+                }
+                nodes {
+                  number
+                  linkedBranches(first: 20) {
+                    nodes {
+                      ref {
+                        name
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          """
+
+
+          def run_git(*args: str) -> subprocess.CompletedProcess[str]:
+              return subprocess.run(["git", *args], capture_output=True, text=True)
+
+
+          def gh_api(endpoint: str, *, method: str = "GET", paginate: bool = False) -> subprocess.CompletedProcess[str]:
+              cmd = ["gh", "api"]
+              if method != "GET":
+                  cmd.extend(["-X", method])
+              if paginate:
+                  cmd.extend(["--paginate", "--slurp"])
+              cmd.append(endpoint)
+              return subprocess.run(cmd, capture_output=True, text=True)
+
+
+          def gh_graphql(query: str, variables: dict[str, object]) -> dict:
+              cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+              for key, val in variables.items():
+                  if val is None:
+                      continue
+                  if isinstance(val, int):
+                      cmd.extend(["-F", f"{key}={val}"])
+                  else:
+                      cmd.extend(["-f", f"{key}={val}"])
+              proc = subprocess.run(cmd, capture_output=True, text=True)
+              if proc.returncode != 0:
+                  raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
+              data = json.loads(proc.stdout)
+              if data.get("errors"):
+                  raise RuntimeError(json.dumps(data["errors"]))
+              return data.get("data", {})
+
+
+          def parse_timestamp(raw: str) -> datetime:
+              return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+          def md_escape(value: str) -> str:
+              return value.replace("|", "\\|").replace("\n", " ").strip()
+
+
+          def commit_timestamp(rev: str) -> datetime:
+              proc = run_git("show", "-s", "--format=%ct", rev)
+              if proc.returncode != 0:
+                  raise RuntimeError(f"git show failed for {rev}: {proc.stderr.strip()}")
+              return datetime.fromtimestamp(int(proc.stdout.strip()), tz=timezone.utc)
+
+
+          def get_open_issue_branch_links(owner: str, name: str) -> dict[str, list[int]]:
+              links: dict[str, list[int]] = {}
+              cursor = None
+              while True:
+                  data = gh_graphql(
+                      OPEN_ISSUES_LINKED_BRANCHES_QUERY,
+                      {"owner": owner, "name": name, "cursor": cursor},
+                  )
+                  issues_conn = (data.get("repository") or {}).get("issues") or {}
+                  for node in issues_conn.get("nodes") or []:
+                      num = node.get("number")
+                      if not num:
+                          continue
+                      for lb in (node.get("linkedBranches") or {}).get("nodes") or []:
+                          ref = (lb or {}).get("ref") or {}
+                          bname = ref.get("name")
+                          if bname:
+                              links.setdefault(bname, []).append(num)
+                  page_info = issues_conn.get("pageInfo") or {}
+                  if not page_info.get("hasNextPage"):
+                      break
+                  cursor = page_info.get("endCursor")
+              return links
+
+
+          def find_merge_timestamp(
+              branch_sha: str,
+              target_ref: str,
+              first_parent_cache: dict[str, set[str]],
+          ) -> datetime:
+              if target_ref not in first_parent_cache:
+                  fp_proc = run_git("rev-list", "--first-parent", target_ref)
+                  first_parent_cache[target_ref] = set(fp_proc.stdout.splitlines()) if fp_proc.returncode == 0 else set()
+
+              fp_set = first_parent_cache[target_ref]
+              if branch_sha in fp_set:
+                  return commit_timestamp(branch_sha)
+
+              anc_proc = run_git("rev-list", "--ancestry-path", f"{branch_sha}..{target_ref}")
+              if anc_proc.returncode == 0:
+                  merge_commits = [sha for sha in anc_proc.stdout.splitlines() if sha in fp_set]
+                  if merge_commits:
+                      return commit_timestamp(merge_commits[-1])
+
+              return commit_timestamp(branch_sha)
+
+
+          def has_no_mergeable_diff(target_ref: str, branch_ref: str) -> bool:
+              target_tree_proc = run_git("rev-parse", f"{target_ref}^{{tree}}")
+              if target_tree_proc.returncode != 0:
+                  return False
+              target_tree = target_tree_proc.stdout.strip()
+              mt_proc = run_git("merge-tree", "--write-tree", target_ref, branch_ref)
+              if mt_proc.returncode != 0:
+                  return False
+              merged_tree = mt_proc.stdout.splitlines()[0].strip() if mt_proc.stdout.strip() else ""
+              return bool(merged_tree) and merged_tree == target_tree
+
+
+          def main() -> int:
+              repo = os.environ["REPO"]
+              owner, name = repo.split("/", 1)
+              default_branch = os.environ.get("DEFAULT_BRANCH", "master").strip() or "master"
+              dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+
+              try:
+                  max_age_days = float(os.environ.get("MAX_AGE_DAYS", "7"))
+              except ValueError:
+                  print(f"::error::Invalid max_age_days: {os.environ.get('MAX_AGE_DAYS')!r}", file=sys.stderr)
+                  return 1
+              if max_age_days <= 0:
+                  print(f"::error::max_age_days must be positive, got {max_age_days}", file=sys.stderr)
+                  return 1
+
+              branches_proc = gh_api(f"repos/{repo}/branches?per_page=100", paginate=True)
+              if branches_proc.returncode != 0:
+                  print(f"::error::Failed to list branches: {branches_proc.stderr.strip()}", file=sys.stderr)
+                  return 1
+              branch_pages = json.loads(branches_proc.stdout) if branches_proc.stdout.strip() else []
+              all_branches: dict[str, dict] = {
+                  b["name"]: b for page in branch_pages for b in page if isinstance(b, dict) and b.get("name")
+              }
+
+              prs_proc = gh_api(f"repos/{repo}/pulls?state=open&per_page=100", paginate=True)
+              if prs_proc.returncode != 0:
+                  print(f"::error::Failed to list open PRs: {prs_proc.stderr.strip()}", file=sys.stderr)
+                  return 1
+              pr_pages = json.loads(prs_proc.stdout) if prs_proc.stdout.strip() else []
+              open_pr_refs: dict[str, list[int]] = {}
+              for page in pr_pages:
+                  for pr in page:
+                      pr_num = pr.get("number")
+                      head = pr.get("head") or {}
+                      head_repo = (head.get("repo") or {}).get("full_name")
+                      if head.get("ref") and (head_repo is None or head_repo.lower() == repo.lower()):
+                          open_pr_refs.setdefault(head["ref"], []).append(pr_num)
+                      base = pr.get("base") or {}
+                      if base.get("ref"):
+                          open_pr_refs.setdefault(base["ref"], []).append(pr_num)
+
+              try:
+                  open_issue_links = get_open_issue_branch_links(owner, name)
+              except Exception as exc:
+                  print(f"::error::Could not verify open issue branch links: {exc}", file=sys.stderr)
+                  return 1
+
+              protected_branches = {
+                  bname
+                  for bname, meta in all_branches.items()
+                  if bname == default_branch
+                  or bname in PROTECTED_NAMES
+                  or bname.startswith("release/")
+                  or meta.get("protected")
+              }
+
+              local_shas: dict[str, str] = {}
+              for bname in all_branches:
+                  rev = run_git("rev-parse", "--verify", f"refs/remotes/origin/{bname}")
+                  if rev.returncode == 0:
+                      local_shas[bname] = rev.stdout.strip()
+
+              target_order = [
+                  *(b for b in [default_branch] if b in local_shas),
+                  *sorted(b for b in protected_branches if b != default_branch and b in local_shas),
+                  *sorted(b for b in local_shas if b not in protected_branches),
+              ]
+
+              now = datetime.now(timezone.utc)
+              cutoff = now - timedelta(days=max_age_days)
+              print(f"Checking {len(all_branches)} branch(es) (cutoff: {cutoff.isoformat()}, dry_run={dry_run})")
+
+              first_parent_cache: dict[str, set[str]] = {}
+              deleted: list[tuple[str, str, str, str]] = []
+              kept: list[tuple[str, str]] = []
+              failed: list[tuple[str, str]] = []
+
+              for branch in sorted(all_branches):
+                  if branch in protected_branches:
+                      if branch == default_branch:
+                          reason = "Default branch"
+                      elif all_branches[branch].get("protected"):
+                          reason = "Branch protection enabled"
+                      else:
+                          reason = "Protected branch name"
+                      print(f"Keeping '{branch}': {reason}")
+                      kept.append((branch, reason))
+                      continue
+
+                  if branch in open_issue_links:
+                      refs = ", ".join(f"#{n}" for n in sorted(set(open_issue_links[branch])))
+                      reason = f"Linked to open issue(s) {refs}"
+                      print(f"Keeping '{branch}': {reason}")
+                      kept.append((branch, reason))
+                      continue
+
+                  if branch in open_pr_refs:
+                      pr_list = ", ".join(f"#{n}" for n in sorted(set(open_pr_refs[branch])) if n)
+                      reason = f"Referenced by open PR(s) {pr_list}" if pr_list else "Referenced by an open PR"
+                      print(f"Keeping '{branch}': {reason}")
+                      kept.append((branch, reason))
+                      continue
+
+                  branch_sha = local_shas.get(branch)
+                  if not branch_sha:
+                      reason = "Remote ref not found locally"
+                      print(f"Keeping '{branch}': {reason}")
+                      kept.append((branch, reason))
+                      continue
+
+                  branch_ref = f"refs/remotes/origin/{branch}"
+                  merged_into: str | None = None
+                  merged_at: datetime | None = None
+                  merge_method = ""
+
+                  for target in target_order:
+                      if target == branch:
+                          continue
+                      target_sha = local_shas[target]
+                      if target_sha == branch_sha and target not in protected_branches:
+                          continue
+
+                      target_ref = f"refs/remotes/origin/{target}"
+                      anc = run_git("merge-base", "--is-ancestor", branch_sha, target_sha)
+                      if anc.returncode != 0:
+                          continue
+
+                      ahead = run_git("rev-list", "--count", f"{target_sha}..{branch_sha}")
+                      if ahead.returncode != 0 or ahead.stdout.strip() != "0":
+                          continue
+
+                      candidate_time = find_merge_timestamp(branch_sha, target_ref, first_parent_cache)
+                      if candidate_time < cutoff:
+                          merged_into = target
+                          merged_at = candidate_time
+                          merge_method = "git merge"
+                          break
+                      if merged_at is None or candidate_time < merged_at:
+                          merged_into = target
+                          merged_at = candidate_time
+                          merge_method = "git merge"
+
+                  if not (merged_at and merged_at < cutoff):
+                      pr_head = urllib.parse.quote(f"{owner}:{branch}", safe="")
+                      closed_prs_proc = gh_api(f"repos/{repo}/pulls?state=closed&head={pr_head}&per_page=100")
+                      if closed_prs_proc.returncode == 0 and closed_prs_proc.stdout.strip():
+                          for pr in json.loads(closed_prs_proc.stdout):
+                              pr_merged_raw = pr.get("merged_at")
+                              base_ref_name = (pr.get("base") or {}).get("ref")
+                              if not pr_merged_raw or not base_ref_name or base_ref_name == branch:
+                                  continue
+                              if base_ref_name not in local_shas:
+                                  continue
+                              pr_merged_at = parse_timestamp(pr_merged_raw)
+                              if pr_merged_at >= cutoff:
+                                  if merged_at is None or pr_merged_at < merged_at:
+                                      if has_no_mergeable_diff(f"refs/remotes/origin/{base_ref_name}", branch_ref):
+                                          merged_into = base_ref_name
+                                          merged_at = pr_merged_at
+                                          merge_method = f"PR #{pr['number']}"
+                                  continue
+                              if has_no_mergeable_diff(f"refs/remotes/origin/{base_ref_name}", branch_ref):
+                                  merged_into = base_ref_name
+                                  merged_at = pr_merged_at
+                                  merge_method = f"PR #{pr['number']}"
+                                  break
+
+                  if merged_into and merged_at and merged_at < cutoff:
+                      age_days = (now - merged_at).total_seconds() / 86400.0
+                      if dry_run:
+                          print(
+                              f"[DRY RUN] Would delete '{branch}' "
+                              f"(merged into '{merged_into}' {age_days:.1f}d ago via {merge_method})"
+                          )
+                          deleted.append((branch, merged_into, f"{age_days:.1f}d", merge_method))
+                      else:
+                          print(
+                              f"Deleting stale merged branch '{branch}' "
+                              f"(merged into '{merged_into}' {age_days:.1f}d ago via {merge_method})"
+                          )
+                          ref_enc = urllib.parse.quote(branch, safe="/")
+                          del_proc = gh_api(f"repos/{repo}/git/refs/heads/{ref_enc}", method="DELETE")
+                          if del_proc.returncode == 0:
+                              deleted.append((branch, merged_into, f"{age_days:.1f}d", merge_method))
+                          else:
+                              err_msg = del_proc.stderr.strip() or "Unknown error"
+                              print(f"::error::Failed to delete branch '{branch}': {err_msg}", file=sys.stderr)
+                              failed.append((branch, err_msg))
+                  elif merged_into and merged_at:
+                      age_days = (now - merged_at).total_seconds() / 86400.0
+                      remaining_days = max(0.0, max_age_days - age_days)
+                      reason = f"Merged into `{merged_into}` {age_days:.1f}d ago ({remaining_days:.1f}d remaining)"
+                      print(f"Keeping '{branch}': {reason}")
+                      kept.append((branch, reason))
+                  else:
+                      default_sha = local_shas.get(default_branch)
+                      reason = "Has unmerged changes"
+                      if default_sha:
+                          ahead_def = run_git("rev-list", "--count", f"{default_sha}..{branch_sha}")
+                          if ahead_def.returncode == 0:
+                              cnt = int(ahead_def.stdout.strip())
+                              if cnt > 0:
+                                  unit = "commit" if cnt == 1 else "commits"
+                                  reason = f"Unmerged ({cnt} {unit} ahead of `{default_branch}`)"
+                      print(f"Keeping '{branch}': {reason}")
+                      kept.append((branch, reason))
+
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  mode_badge = " _(Dry Run)_" if dry_run else ""
+                  action_col = "Would Delete" if dry_run else "Deleted"
+                  lines = [
+                      f"## Cleanup Stale Merged Branches{mode_badge}",
+                      "",
+                      f"**Max age:** `{max_age_days:g}d` · **Cutoff:** `{cutoff.strftime('%Y-%m-%d %H:%M UTC')}`",
+                      "",
+                      f"| Checked | {action_col} | Kept | Failed |",
+                      "| :---: | :---: | :---: | :---: |",
+                      f"| {len(all_branches)} | {len(deleted)} | {len(kept)} | {len(failed)} |",
+                  ]
+                  if deleted:
+                      lines.extend([
+                          "",
+                          f"### {action_col} Branches ({len(deleted)})",
+                          "",
+                          "| Branch | Merged Into | Age | Method |",
+                          "| :--- | :--- | ---: | :--- |",
+                      ])
+                      for bname, target_name, age_str, method in deleted:
+                          lines.append(
+                              f"| `{md_escape(bname)}` | `{md_escape(target_name)}` | {age_str} | {md_escape(method)} |"
+                          )
+                  if kept:
+                      lines.extend([
+                          "",
+                          f"### Kept Branches ({len(kept)})",
+                          "",
+                          "| Branch | Reason |",
+                          "| :--- | :--- |",
+                      ])
+                      for bname, reason in kept:
+                          lines.append(f"| `{md_escape(bname)}` | {md_escape(reason)} |")
+                  if failed:
+                      lines.extend([
+                          "",
+                          f"### Failed Deletions ({len(failed)})",
+                          "",
+                          "| Branch | Error |",
+                          "| :--- | :--- |",
+                      ])
+                      for bname, err_msg in failed:
+                          lines.append(f"| `{md_escape(bname)}` | {md_escape(err_msg)} |")
+                  lines.append("")
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write("\n".join(lines) + "\n")
+
+              return 1 if failed else 0
+
+
+          sys.exit(main())
+          PY

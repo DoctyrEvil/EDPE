@@ -1,15 +1,18 @@
 #include "amd_fsr_fg_backend.h"
 
+#include "amd_fsr_fg_logic.h"
 #include "guarded_call.h"
 #include "log.h"
 
 #include <atomic>
 #include <cfloat>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 #if defined(EDPE_ENABLE_FFX_FG) && EDPE_ENABLE_FFX_FG
 #include <ffx_api.h>
@@ -86,8 +89,12 @@ struct AmdFsrFgBackend::Impl {
     bool asyncWorkloadsSupported = false;
     bool hasRegisteredUiState = false;
     ID3D12Resource* lastRegisteredUiRes = nullptr;
-    std::string providerVersion = "unavailable";
+    char providerVersion[64] = "unavailable";
+    std::vector<uint64_t> offeredVersionIds;
+    std::vector<std::string> offeredVersionNames;
+    bool queriedOfferedVersions = false;
     wchar_t unavailableMsg[256] = L"";
+    wchar_t lastErrorMsg[256] = L"";
 
 #if defined(EDPE_ENABLE_FFX_FG) && EDPE_ENABLE_FFX_FG
     HMODULE loaderDll = nullptr;
@@ -194,6 +201,66 @@ struct AmdFsrFgBackend::Impl {
         lastRegisteredUiRes = nullptr;
     }
 
+    void queryOfferedVersions(ID3D12Device* dev) {
+        if (queriedOfferedVersions || !dev || !ffx.Query || faulted) return;
+        queriedOfferedVersions = true;
+        offeredVersionIds.clear();
+        offeredVersionNames.clear();
+
+        uint64_t count = 0;
+        ffxQueryDescGetVersions query{};
+        query.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+        query.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+        query.device = dev;
+        query.outputCount = &count;
+
+        ffxReturnCode_t rc = callFfxGuarded(L"ffxQuery(FG versions count)", &faulted,
+                                            [&] { return ffx.Query(nullptr, &query.header); });
+        if (rc != FFX_API_RETURN_OK || faulted) {
+            wchar_t msg[192]{};
+            std::swprintf(msg, 192, L"EDPE AmdFsrFg: AMD's runtime reported no FG versions (rc=%u)", rc);
+            EdpeLog(msg);
+            return;
+        }
+        if (count > 0) {
+            std::vector<uint64_t> ids(static_cast<size_t>(count), 0);
+            std::vector<const char*> names(static_cast<size_t>(count), nullptr);
+            query.outputCount = &count;
+            query.versionIds = ids.data();
+            query.versionNames = names.data();
+            rc = callFfxGuarded(L"ffxQuery(FG versions list)", &faulted,
+                                [&] { return ffx.Query(nullptr, &query.header); });
+            if (rc != FFX_API_RETURN_OK || faulted) {
+                wchar_t msg[192]{};
+                std::swprintf(msg, 192, L"EDPE AmdFsrFg: reading FG version list failed (rc=%u)", rc);
+                EdpeLog(msg);
+                return;
+            }
+            const size_t n = (std::min)(static_cast<size_t>(count), names.size());
+            offeredVersionIds.assign(ids.begin(), ids.begin() + static_cast<ptrdiff_t>(n));
+            offeredVersionNames.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                // Copy names immediately; FFX docs warn versionNames may reuse static buffers.
+                offeredVersionNames.emplace_back(names[i] ? names[i] : "");
+            }
+        }
+        const std::string list = fg_logic::formatFgProviderList(offeredVersionNames);
+        wchar_t msg[320]{};
+        if (!list.empty()) {
+            std::swprintf(msg, 320, L"EDPE AmdFsrFg: AMD's runtime offers FG %hs", list.c_str());
+        } else {
+            std::swprintf(msg, 320, L"EDPE AmdFsrFg: AMD's runtime offers no FG providers for this GPU");
+        }
+        EdpeLog(msg);
+    }
+
+    static bool isVersionNegotiationRetryable(ffxReturnCode_t rc) {
+        return rc == FFX_API_RETURN_ERROR_PARAMETER ||
+               rc == FFX_API_RETURN_NO_PROVIDER ||
+               rc == FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE ||
+               rc == FFX_API_RETURN_PROVIDER_NO_SUPPORT_NEW_DESCTYPE;
+    }
+
     bool ensureFgContext(const FrameGenerationInputs& inputs) {
         const DXGI_FORMAT bbFmt = presenter->format();
         const DXGI_FORMAT hudlessFmt = inputs.hudlessColor
@@ -210,45 +277,93 @@ struct AmdFsrFgBackend::Impl {
         }
 
         destroyFgContextOnly();
+        lastErrorMsg[0] = L'\0';
 
-        ffxCreateBackendDX12Desc backendDesc{};
-        backendDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
-        backendDesc.device = presenter->bridge().d3d12Device();
-
-        ffxCreateContextDescFrameGenerationVersion verDesc{};
-        verDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
-        verDesc.header.pNext = &backendDesc.header;
-        verDesc.version = FFX_FRAMEGENERATION_VERSION;
-
-        ffxCreateContextDescFrameGenerationHudless hudlessDesc{};
-        hudlessDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS;
-        hudlessDesc.header.pNext = &verDesc.header;
-        hudlessDesc.hudlessBackBufferFormat = ffxApiGetSurfaceFormatDX12(hudlessFmt);
+        ID3D12Device* dev12 = presenter->bridge().d3d12Device();
+        queryOfferedVersions(dev12);
+        if (faulted) return false;
 
         const uint32_t maxRenW = inputs.outputWidth;
         const uint32_t maxRenH = inputs.outputHeight;
-
-        ffxCreateContextDescFrameGeneration fgDesc{};
-        fgDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-        fgDesc.header.pNext = (hudlessFmt != bbFmt) ? &hudlessDesc.header : &verDesc.header;
-        fgDesc.displaySize = {inputs.outputWidth, inputs.outputHeight};
-        fgDesc.maxRenderSize = {maxRenW, maxRenH};
-        fgDesc.backBufferFormat = ffxApiGetSurfaceFormatDX12(bbFmt);
         const uint32_t baseFlags =
             FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED |
             FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE |
             (!lowResMv ? FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS : 0u) |
             (inputs.isHdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0u);
-
         // Keep FSR FG synchronous on the bridge's Direct queue to avoid WDDM cross-API
         // preemption spikes against D3D11 and ensure slotPresentFence_ covers FG reads.
         const bool tryAsync = false;
-        fgDesc.flags = baseFlags;
-        if (faulted) return false;
-        const ffxReturnCode_t rc = callFfxGuarded(L"ffxCreateContext(FrameGeneration)", &faulted,
-                                                  [&] { return ffx.CreateContext(&fgCtx, &fgDesc.header, nullptr); });
-        if (rc != FFX_API_RETURN_OK || !fgCtx) {
-            logFfxError(L"ffxCreateContext(FrameGeneration)", rc);
+
+        const auto attempts = fg_logic::buildFgContextAttempts(
+            FFX_FRAMEGENERATION_VERSION, offeredVersionIds, offeredVersionNames);
+        fg_logic::FgCreateAttempt succeededAttempt{};
+        ffxReturnCode_t lastRc = FFX_API_RETURN_ERROR;
+
+        for (const auto& attempt : attempts) {
+            if (faulted) return false;
+
+            ffxCreateBackendDX12Desc backendDesc{};
+            backendDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+            backendDesc.device = dev12;
+
+            ffxOverrideVersion overrideDesc{};
+            overrideDesc.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+            overrideDesc.versionId = attempt.overrideVersionId;
+
+            ffxCreateContextDescFrameGenerationVersion verDesc{};
+            verDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
+            verDesc.version = attempt.apiVersion;
+
+            ffxCreateContextDescFrameGenerationHudless hudlessDesc{};
+            hudlessDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS;
+            hudlessDesc.hudlessBackBufferFormat = ffxApiGetSurfaceFormatDX12(hudlessFmt);
+
+            ffxApiHeader* tail = &backendDesc.header;
+            if (attempt.overrideVersionId != 0) {
+                overrideDesc.header.pNext = tail;
+                tail = &overrideDesc.header;
+            }
+            if (attempt.includeVersionDesc) {
+                verDesc.header.pNext = tail;
+                tail = &verDesc.header;
+            }
+            if (hudlessFmt != bbFmt) {
+                hudlessDesc.header.pNext = tail;
+                tail = &hudlessDesc.header;
+            }
+
+            ffxCreateContextDescFrameGeneration fgDesc{};
+            fgDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+            fgDesc.header.pNext = tail;
+            fgDesc.displaySize = {inputs.outputWidth, inputs.outputHeight};
+            fgDesc.maxRenderSize = {maxRenW, maxRenH};
+            fgDesc.backBufferFormat = ffxApiGetSurfaceFormatDX12(bbFmt);
+            fgDesc.flags = baseFlags;
+
+            fgCtx = nullptr;
+            lastRc = callFfxGuarded(L"ffxCreateContext(FrameGeneration)", &faulted,
+                                    [&] { return ffx.CreateContext(&fgCtx, &fgDesc.header, nullptr); });
+            if (lastRc == FFX_API_RETURN_OK && fgCtx) {
+                succeededAttempt = attempt;
+                break;
+            }
+            fgCtx = nullptr;
+            if (faulted || !isVersionNegotiationRetryable(lastRc)) {
+                break;
+            }
+        }
+
+        if (lastRc != FFX_API_RETURN_OK || !fgCtx) {
+            logFfxError(L"ffxCreateContext(FrameGeneration)", lastRc);
+            const std::string offeredList = fg_logic::formatFgProviderList(offeredVersionNames);
+            if (!offeredList.empty()) {
+                std::swprintf(lastErrorMsg, 256,
+                              L"FSR FG context failed (rc=%u, offered: %hs)",
+                              lastRc, offeredList.c_str());
+            } else {
+                std::swprintf(lastErrorMsg, 256,
+                              L"FSR FG context failed (rc=%u)", lastRc);
+            }
             fgCtx = nullptr;
             return false;
         }
@@ -258,9 +373,31 @@ struct AmdFsrFgBackend::Impl {
         const ffxReturnCode_t verRc = callFfxGuarded(L"ffxQuery(ProviderVersion)", &faulted,
                                                      [&] { return ffx.Query(&fgCtx, &verQuery.header); });
         if (verRc == FFX_API_RETURN_OK && verQuery.versionName) {
-            providerVersion = verQuery.versionName;
+            std::snprintf(providerVersion, sizeof(providerVersion), "%s", verQuery.versionName);
         }
         if (faulted) return false;
+
+        {
+            wchar_t msg[320]{};
+            if (succeededAttempt.includeVersionDesc) {
+                uint32_t maj = 0, min = 0, pat = 0;
+                fg_logic::decodeFfxVersion(succeededAttempt.apiVersion, &maj, &min, &pat);
+                std::swprintf(msg, 320,
+                              L"EDPE AmdFsrFg: FG context created (provider=%hs, api=%u.%u.%u, %ux%u, lowResMv=%d, hdr=%d, override=%d)",
+                              providerVersion, maj, min, pat,
+                              inputs.outputWidth, inputs.outputHeight,
+                              lowResMv ? 1 : 0, inputs.isHdr ? 1 : 0,
+                              succeededAttempt.overrideVersionId != 0 ? 1 : 0);
+            } else {
+                std::swprintf(msg, 320,
+                              L"EDPE AmdFsrFg: FG context created (provider=%hs, api=default, %ux%u, lowResMv=%d, hdr=%d, override=%d)",
+                              providerVersion,
+                              inputs.outputWidth, inputs.outputHeight,
+                              lowResMv ? 1 : 0, inputs.isHdr ? 1 : 0,
+                              succeededAttempt.overrideVersionId != 0 ? 1 : 0);
+            }
+            EdpeLog(msg);
+        }
 
         activeWidth = inputs.outputWidth;
         activeHeight = inputs.outputHeight;
@@ -271,6 +408,7 @@ struct AmdFsrFgBackend::Impl {
         activeIsHdr = inputs.isHdr;
         activeLowResMv = lowResMv;
         asyncWorkloadsSupported = tryAsync;
+        lastErrorMsg[0] = L'\0';
         return true;
     }
 #endif
@@ -297,6 +435,9 @@ const wchar_t* AmdFsrFgBackend::unavailableReason() const {
     if (!impl_->ensureLoaderLoaded()) {
         return impl_->unavailableMsg;
     }
+    if (impl_->lastErrorMsg[0] != L'\0') {
+        return impl_->lastErrorMsg;
+    }
     return L"";
 #else
     return L"Built without FidelityFX SDK v2.4+ (EDPE_ENABLE_FFX_FG=0)";
@@ -310,47 +451,99 @@ bool AmdFsrFgBackend::initialize(D3D12ProxyPresenter* presenter) {
     // A fault belongs to the contexts that threw. Clear it only once none is left, so a throw on a live context
     // (for example from the present thread) is never discarded by this reset.
     if (!impl_->fgCtx && !impl_->swapChainCtx) impl_->faulted = false;
-    if (!presenter || !presenter->isInitialized() || !presenter->swapChain() ||
-        !presenter->bridge().commandQueue()) {
+    if (!presenter || !presenter->isInitialized() || !presenter->dxgiFactory() ||
+        !presenter->targetHwnd() || !presenter->bridge().commandQueue()) {
         return false;
     }
     if (!impl_->ensureLoaderLoaded()) {
         return false;
     }
 
-    IDXGISwapChain4* rawSc = presenter->detachSwapChainForWrap();
-    if (!rawSc) return false;
+    impl_->lastErrorMsg[0] = L'\0';
+    impl_->queriedOfferedVersions = false;
+    impl_->offeredVersionIds.clear();
+    impl_->offeredVersionNames.clear();
 
-    ffxCreateContextDescFrameGenerationSwapChainVersionDX12 scVer{};
-    scVer.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;
-    scVer.version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION;
+    const bool hadPlainSc = (presenter->swapChain() != nullptr);
+    if (hadPlainSc) {
+        IDXGISwapChain4* rawSc = presenter->detachSwapChainForWrap();
+        if (rawSc) rawSc->Release();
+    }
 
-    IDXGISwapChain4* wrappedSc = rawSc;
-    ffxCreateContextDescFrameGenerationSwapChainWrapDX12 wrapDesc{};
-    wrapDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WRAP_DX12;
-    wrapDesc.header.pNext = &scVer.header;
-    wrapDesc.swapchain = &wrappedSc;
-    wrapDesc.gameQueue = presenter->bridge().commandQueue();
+    DXGI_SWAP_CHAIN_DESC1 scDesc = sanitizeFlipSwapChainDesc(
+        presenter->width(), presenter->height(),
+        presenter->format(), presenter->bufferCount(),
+        presenter->swapChainFlags(), presenter->isTearingSupported());
 
-    const ffxReturnCode_t rc = callFfxGuarded(L"ffxCreateContext(SwapChainWrapDX12)", &impl_->faulted,
-                                              [&] { return impl_->ffx.CreateContext(&impl_->swapChainCtx, &wrapDesc.header, nullptr); });
-    if (rc != FFX_API_RETURN_OK || !impl_->swapChainCtx || !wrappedSc) {
-        logFfxError(L"ffxCreateContext(SwapChainWrapDX12)", rc);
+    const auto scCandidates =
+        fg_logic::buildSwapChainVersionCandidates(FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION);
+    IDXGISwapChain4* wrappedSc = nullptr;
+    ffxReturnCode_t rc = FFX_API_RETURN_ERROR;
+
+    for (const uint32_t verCandidate : scCandidates) {
+        if (impl_->faulted) break;
+        wrappedSc = nullptr;
+
+        ffxCreateContextDescFrameGenerationSwapChainVersionDX12 scVer{};
+        scVer.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;
+        scVer.version = verCandidate;
+
+        ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 hwndDesc{};
+        hwndDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12;
+        hwndDesc.header.pNext = (verCandidate != 0) ? &scVer.header : nullptr;
+        hwndDesc.swapchain = &wrappedSc;
+        hwndDesc.hwnd = presenter->targetHwnd();
+        hwndDesc.desc = &scDesc;
+        hwndDesc.fullscreenDesc = nullptr;
+        hwndDesc.dxgiFactory = presenter->dxgiFactory();
+        hwndDesc.gameQueue = presenter->bridge().commandQueue();
+
         impl_->swapChainCtx = nullptr;
-        // Re-attach raw swapchain if wrap failed before replacing, or recreate plain swapchain.
-        if (!presenter->attachWrappedSwapChain(rawSc)) {
+        rc = callFfxGuarded(L"ffxCreateContext(SwapChainForHwndDX12)", &impl_->faulted,
+                            [&] { return impl_->ffx.CreateContext(&impl_->swapChainCtx, &hwndDesc.header, nullptr); });
+        if (rc == FFX_API_RETURN_OK && impl_->swapChainCtx && wrappedSc) {
+            break;
+        }
+        if (impl_->swapChainCtx && !impl_->faulted) {
+            callFfxGuarded(L"ffxDestroyContext(SwapChain, partial)", &impl_->faulted,
+                           [&] { return impl_->ffx.DestroyContext(&impl_->swapChainCtx, nullptr); });
+        }
+        impl_->swapChainCtx = nullptr;
+        if (wrappedSc) {
+            wrappedSc->Release();
+            wrappedSc = nullptr;
+        }
+        if (impl_->faulted || !Impl::isVersionNegotiationRetryable(rc)) {
+            break;
+        }
+    }
+
+    if (rc != FFX_API_RETURN_OK || !impl_->swapChainCtx || !wrappedSc) {
+        logFfxError(L"ffxCreateContext(SwapChainForHwndDX12)", rc);
+        std::swprintf(impl_->lastErrorMsg, 256, L"SwapChainForHwndDX12 failed (rc=%u)", rc);
+        impl_->swapChainCtx = nullptr;
+        if (hadPlainSc && !presenter->suppressPlainSwapChainRestore()) {
             presenter->recreatePlainSwapChain();
         }
         return false;
     }
 
     if (!presenter->attachWrappedSwapChain(wrappedSc)) {
-        callFfxGuarded(L"ffxDestroyContext(SwapChain, attach failed)", &impl_->faulted,
-                       [&] { return impl_->ffx.DestroyContext(&impl_->swapChainCtx, nullptr); });
+        if (IDXGISwapChain4* detached = presenter->detachSwapChainForWrap()) {
+            detached->Release();
+        }
+        if (!impl_->faulted) {
+            callFfxGuarded(L"ffxDestroyContext(SwapChain, attach failed)", &impl_->faulted,
+                           [&] { return impl_->ffx.DestroyContext(&impl_->swapChainCtx, nullptr); });
+        }
         impl_->swapChainCtx = nullptr;
-        presenter->recreatePlainSwapChain();
+        if (hadPlainSc && !presenter->suppressPlainSwapChainRestore()) {
+            presenter->recreatePlainSwapChain();
+        }
         return false;
     }
+
+    presenter->dxgiFactory()->MakeWindowAssociation(presenter->targetHwnd(), DXGI_MWA_NO_ALT_ENTER);
 
     impl_->presenter = presenter;
     impl_->swapChainWrapped = true;
@@ -374,10 +567,16 @@ void AmdFsrFgBackend::shutdown() {
     impl_->hasRegisteredUiState = false;
     impl_->lastRegisteredUiRes = nullptr;
 
-    if (impl_->swapChainCtx) {
-        if (impl_->presenter) {
-            impl_->presenter->bridge().waitGpuIdle();
+    if (impl_->presenter) {
+        impl_->presenter->waitAllGpuIdle();
+    }
+    if (impl_->swapChainWrapped && impl_->presenter) {
+        if (IDXGISwapChain4* sc = impl_->presenter->detachSwapChainForWrap()) {
+            sc->Release();
         }
+    }
+
+    if (impl_->swapChainCtx) {
         if (!impl_->faulted) {
             callFfxGuarded(L"ffxDestroyContext(SwapChain)", &impl_->faulted,
                            [&] { return impl_->ffx.DestroyContext(&impl_->swapChainCtx, nullptr); });
@@ -385,7 +584,8 @@ void AmdFsrFgBackend::shutdown() {
         impl_->swapChainCtx = nullptr;
     }
 
-    if (impl_->swapChainWrapped && impl_->presenter && impl_->presenter->isInitialized()) {
+    if (impl_->swapChainWrapped && impl_->presenter && impl_->presenter->isInitialized() &&
+        !impl_->presenter->suppressPlainSwapChainRestore()) {
         impl_->presenter->recreatePlainSwapChain();
     }
 
@@ -495,10 +695,6 @@ bool AmdFsrFgBackend::evaluate(ID3D12GraphicsCommandList* cmdList,
     if (cfgRc != FFX_API_RETURN_OK) {
         logFfxError(L"ffxConfigure(FrameGeneration)", cfgRc);
         return false;
-    }
-
-    if (!enabled) {
-        return true;
     }
 
     FgCameraMatrices camMats{};
@@ -628,7 +824,8 @@ bool AmdFsrFgBackend::queryGpuMemoryUsage(uint64_t* outFgTotalBytes,
 }
 
 const char* AmdFsrFgBackend::providerVersionString() const {
-    return impl_->providerVersion.c_str();
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->providerVersion;
 }
 
 } // namespace edpe

@@ -9,6 +9,9 @@
 #include "ngx_context.h"
 #include "capture_format.h"
 #include "config.h"
+#include "discord_rpc.h"
+#include "update_checker.h"
+#include "station_opt.h"
 #include "perf_overlay.h"
 #include "input_hook.h"
 #include "jitter_logger.h"
@@ -42,6 +45,27 @@
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
 namespace {
+struct UiBlurCallbackState {
+    edpe::UiBlurPass* pass = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11Texture2D* backbuffer = nullptr;
+    ID3D11RenderTargetView* backbufferRtv = nullptr;
+    float radius = 0.0f;
+    D3D11_RECT rect{};
+    bool hasRect = false;
+};
+
+void runUiBlurCallback(const ImDrawList* /*parentList*/, const ImDrawCmd* cmd) {
+    const auto* st = cmd ? static_cast<const UiBlurCallbackState*>(cmd->UserCallbackData) : nullptr;
+    if (!st || !st->pass || !st->ctx || !st->backbuffer) return;
+    EvaluatingUpscalerGuard blurOwnDrawGuard;
+    st->pass->executeBlur(st->ctx, st->backbuffer, st->radius,
+                          st->hasRect ? &st->rect : nullptr, /*preserveState=*/false);
+    if (st->backbufferRtv) {
+        st->ctx->OMSetRenderTargets(1, &st->backbufferRtv, nullptr);
+    }
+}
+
 struct InputMessage {
     HWND window;
     UINT message;
@@ -157,6 +181,7 @@ std::vector<InputMessage> render_input;
 ImGuiStyle s_base_imgui_style;
 bool s_base_style_initialized = false;
 static bool s_reset_menu_layout = false;
+std::atomic<bool> s_swallow_f1_keyup{false};
 
 void TextDisabledWrapped(const char* text) {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
@@ -209,6 +234,19 @@ bool UiProcessInput(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
         return true;
     }
     if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == VK_F7) return true;
+
+    if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) &&
+        wparam == VK_F1 && !(lparam & (1LL << 30))) {
+        if (edpe::UpdateChecker::instance().handleF1KeyDown()) {
+            s_swallow_f1_keyup.store(true, std::memory_order_release);
+            return true;
+        }
+    }
+    if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wparam == VK_F1) {
+        if (s_swallow_f1_keyup.exchange(false, std::memory_order_acq_rel)) {
+            return true;
+        }
+    }
 
     if (cfg.devMode) {
         // F8 debug views removed.
@@ -535,7 +573,9 @@ void queueComparisonItemInternal(ID3D11DeviceContext* context, const wchar_t* na
                 if (backendId > 0) {
                     const auto backend = (backendId == 1) ? edpe::UpscalerBackend::NvidiaDlss :
                                          (backendId == 2) ? edpe::UpscalerBackend::AmdFsr :
-                                         (backendId == 4) ? edpe::UpscalerBackend::BasicTaa : edpe::UpscalerBackend::Taa;
+                                         (backendId == 4) ? edpe::UpscalerBackend::BasicTaa :
+                                         (backendId == 6) ? edpe::UpscalerBackend::DittoSr :
+                                         (backendId == 7) ? edpe::UpscalerBackend::IntelXess : edpe::UpscalerBackend::Taa;
                     upscalerMs = edpe::UpscalerManager::instance().getBackendGpuTimeMs(backend);
                 }
                 ui.overlay_items.push_back({copy, rtv, name ? name : L"", now, backendId, upscalerMs});
@@ -1567,7 +1607,18 @@ bool initializeUi(IDXGISwapChain* swap_chain) {
             edpe::UpscalerManager::instance().isBackendAvailable(edpe::UpscalerBackend::BasicTaa)) {
             edpe::UpscalerManager::instance().setBackend(edpe::UpscalerBackend::BasicTaa);
             edpe::UpscalerManager::instance().setMode(edpe::UpscaleMode::NativeAA);
+        } else if (cfg.upscalerBackend == 6 &&
+            edpe::UpscalerManager::instance().isBackendAvailable(edpe::UpscalerBackend::DittoSr)) {
+            edpe::UpscalerManager::instance().setBackend(edpe::UpscalerBackend::DittoSr);
+            const int m = (cfg.upscaleMode >= 1 && cfg.upscaleMode <= 5) ? cfg.upscaleMode : 1;
+            edpe::UpscalerManager::instance().setMode(static_cast<edpe::UpscaleMode>(m));
+        } else if (cfg.upscalerBackend == 7 &&
+            edpe::UpscalerManager::instance().isBackendAvailable(edpe::UpscalerBackend::IntelXess)) {
+            edpe::UpscalerManager::instance().setBackend(edpe::UpscalerBackend::IntelXess);
+            const int m = (cfg.upscaleMode >= 1 && cfg.upscaleMode <= 5) ? cfg.upscaleMode : 1;
+            edpe::UpscalerManager::instance().setMode(static_cast<edpe::UpscaleMode>(m));
         }
+        ContextCensusApplyDittoSrSettings();
         ContextCensusRefreshMipLodBias();
         edpe::FgRuntime::instance().startCapabilitiesProbeAsync(ui.device);
         if (ui.font_proggy_forever && ui.font_proggy_forever->OwnerAtlas &&
@@ -1694,6 +1745,12 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
         }
     }
 
+    std::string pendingUpdateUrl;
+    if (edpe::UpdateChecker::instance().consumePendingOpenUrl(pendingUpdateUrl)) {
+        EdpeLog(L"EDPE: F1 pressed on update notification - opening download page");
+        ShellExecuteA(nullptr, "open", pendingUpdateUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+
     auto& cfg = edpe::Config::instance();
     const bool comparison_pending = ContextCensusIsComparisonCapturePending();
     const bool show_menu = menu_visible.load();
@@ -1701,7 +1758,13 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
     const bool show_perf = cfg.showPerfOverlay || overlay_capture_pending;
     const bool show_debug_view = false;
 
-    if (!show_menu && !show_perf && !show_debug_view) {
+    auto& updateChecker = edpe::UpdateChecker::instance();
+    const bool depthFound = updateChecker.needsDepthCheck() && (ContextCensusSceneDepthCandidate() >= 0);
+    updateChecker.tickOnPresent(depthFound);
+    const bool show_update_popup = updateChecker.isPopupVisible() && !overlay_capture_pending;
+
+    if (!show_menu && !show_perf && !show_update_popup && !show_debug_view) {
+        ui.blur_pass.releaseTargets();
         std::lock_guard lock(input_mutex);
         pending_input.clear();
         return;
@@ -1741,21 +1804,42 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
 
     const auto app = edpe::ui_theme::resolveAppearance(cfg);
     ImTextureID blurTex = 0;
-    const bool wantMenuBlur = draw_menu && app.menu.frostEnabled && app.menu.frostRadius > 0;
-    const bool wantHudBlur  = show_perf && !overlay_capture_pending && app.hud.frostEnabled && app.hud.frostRadius > 0;
-    if (wantMenuBlur || wantHudBlur) {
-        const float blurRadius = static_cast<float>((std::max)(
-            wantMenuBlur ? app.menu.frostRadius : 0,
-            wantHudBlur  ? app.hud.frostRadius  : 0));
-        ID3D11Texture2D* backbuffer = nullptr;
+    float blurRadius = 0.0f;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> blurBackbuffer;
+    D3D11_RECT blurDirtyRect{};
+    bool hasBlurDirtyRect = false;
+    auto unionBlurRect = [&](float minX, float minY, float maxX, float maxY) {
+        const LONG l = static_cast<LONG>(std::floor(minX));
+        const LONG t = static_cast<LONG>(std::floor(minY));
+        const LONG r = static_cast<LONG>(std::ceil(maxX));
+        const LONG b = static_cast<LONG>(std::ceil(maxY));
+        if (l >= r || t >= b) return;
+        if (!hasBlurDirtyRect) {
+            blurDirtyRect = {l, t, r, b};
+            hasBlurDirtyRect = true;
+        } else {
+            blurDirtyRect.left = (std::min)(blurDirtyRect.left, l);
+            blurDirtyRect.top = (std::min)(blurDirtyRect.top, t);
+            blurDirtyRect.right = (std::max)(blurDirtyRect.right, r);
+            blurDirtyRect.bottom = (std::max)(blurDirtyRect.bottom, b);
+        }
+    };
+    const bool wantMenuBlur  = draw_menu && app.menu.frostEnabled && app.menu.frostRadius > 0;
+    const bool wantHudBlur   = show_perf && !overlay_capture_pending && app.hud.frostEnabled && app.hud.frostRadius > 0;
+    const bool wantPopupBlur = show_update_popup && app.menu.frostEnabled && app.menu.frostRadius > 0;
+    if (wantMenuBlur || wantHudBlur || wantPopupBlur) {
+        blurRadius = static_cast<float>((std::max)({
+            wantMenuBlur  ? app.menu.frostRadius : 0,
+            wantHudBlur   ? app.hud.frostRadius  : 0,
+            wantPopupBlur ? app.menu.frostRadius : 0}));
         if (SUCCEEDED(swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D),
-                                            reinterpret_cast<void**>(&backbuffer))) && backbuffer) {
-            EvaluatingUpscalerGuard blurOwnDrawGuard;
-            if (auto* blurredSrv = ui.blur_pass.captureAndBlur(ui.device, ui.context, backbuffer, blurRadius)) {
+                                            reinterpret_cast<void**>(blurBackbuffer.GetAddressOf()))) && blurBackbuffer) {
+            if (auto* blurredSrv = ui.blur_pass.prepare(ui.device, blurBackbuffer.Get(), blurRadius)) {
                 blurTex = reinterpret_cast<ImTextureID>(blurredSrv);
             }
-            backbuffer->Release();
         }
+    } else {
+        ui.blur_pass.releaseTargets();
     }
 
     ImGui_ImplDX11_NewFrame();
@@ -1774,6 +1858,12 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
         edpe::PerfTracker::instance().renderOverlay(
             draw_menu, cfg.perfOverlayCorner, hudScale, nullptr,
             wantHudBlur ? blurTex : 0, &ui.fonts);
+        if (wantHudBlur && blurTex != 0) {
+            float hudRect[4]{};
+            if (edpe::PerfTracker::instance().lastOverlayRect(hudRect)) {
+                unionBlurRect(hudRect[0], hudRect[1], hudRect[2], hudRect[3]);
+            }
+        }
     }
 
     const float uiScale = std::clamp(cfg.uiScale, 0.5f, 2.5f);
@@ -2088,18 +2178,22 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             auto& upscaler = edpe::UpscalerManager::instance();
             const bool nvidia_available = upscaler.isBackendAvailable(edpe::UpscalerBackend::NvidiaDlss);
             const bool amd_available = upscaler.isBackendAvailable(edpe::UpscalerBackend::AmdFsr);
+            const bool dittosr_available = upscaler.isBackendAvailable(edpe::UpscalerBackend::DittoSr);
+            const bool intel_available = upscaler.isBackendAvailable(edpe::UpscalerBackend::IntelXess);
             bool backend_active = (upscaler.getBackend() != edpe::UpscalerBackend::None);
             bool nvidia_active = (upscaler.getBackend() == edpe::UpscalerBackend::NvidiaDlss);
             bool amd_active = (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr);
             bool taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::Taa);
             bool basic_taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa);
+            bool dittosr_active = (upscaler.getBackend() == edpe::UpscalerBackend::DittoSr);
+            bool intel_active = (upscaler.getBackend() == edpe::UpscalerBackend::IntelXess);
             const auto& cached_tel = edpe::PerfTracker::instance().getCachedTelemetry();
 
             // =========================================================================
             // TAB 1: UPSCALING & FPS
             // =========================================================================
             if ((isDrawer || ui.active_tab == 0)) {
-                const bool showUpCard = matchesFilter("upscaler dlss dlaa fsr taa sharpening mip native ui cockpit");
+                const bool showUpCard = matchesFilter("upscaler dlss dlaa fsr xess intel dittosr taa sharpening mip native ui cockpit");
                 const bool showFgCard = matchesFilter("frame generation fg dlss-g fsr reflex mfg");
                 const bool showLimCard = matchesFilter("fps limiter cap async timer presets");
                 drawDrawerSection("UPSCALING & FPS", showUpCard || showFgCard || showLimCard);
@@ -2164,15 +2258,19 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             nvidia_available ? "NVIDIA DLSS / DLAA" : "NVIDIA DLSS / DLAA (unavailable)",
                             amd_available ? "AMD FSR 3.1.2 (Native AA / SR)" : "AMD FSR 3.1.2 (unavailable)",
                             fsr4_available ? "AMD FSR 4.1.2 (Native AA / SR, D3D12 bridge)" : "AMD FSR 4.1.2 (unavailable)",
+                            intel_available ? "Intel XeSS (Native AA / SR, D3D12 bridge)" : "Intel XeSS (unavailable)",
+                            dittosr_available ? "DittoSR (Native AA / SR, D3D11)" : "DittoSR (unavailable)",
                             "TAA",
                             "Modded TAA"
                         };
-                        const bool upscaler_avail[] = { true, nvidia_available, amd_available, fsr4_available, true, true };
+                        const bool upscaler_avail[] = { true, nvidia_available, amd_available, fsr4_available, intel_available, dittosr_available, true, true };
                         int current_backend_idx = (upscaler.getBackend() == edpe::UpscalerBackend::NvidiaDlss) ? 1 :
                                                   (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr)
                                                       ? (upscaler.isFsr4Selected() ? 3 : 2) :
-                                                  (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa) ? 4 :
-                                                  (upscaler.getBackend() == edpe::UpscalerBackend::Taa) ? 5 : 0;
+                                                  (upscaler.getBackend() == edpe::UpscalerBackend::IntelXess) ? 4 :
+                                                  (upscaler.getBackend() == edpe::UpscalerBackend::DittoSr) ? 5 :
+                                                  (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa) ? 6 :
+                                                  (upscaler.getBackend() == edpe::UpscalerBackend::Taa) ? 7 : 0;
 
                         bool backendChanged = false;
                         if (ImGui::BeginCombo("Upscaler Backend", upscaler_items[current_backend_idx])) {
@@ -2189,7 +2287,11 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                         ? upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::NvidiaDlss)
                                         : (i == 3)
                                             ? upscaler.getFsr4UnavailableReason()
-                                            : upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::AmdFsr);
+                                            : (i == 4)
+                                                ? upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::IntelXess)
+                                                : (i == 5)
+                                                    ? upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::DittoSr)
+                                                    : upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::AmdFsr);
                                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                                         ImGui::SetTooltip("%ls", reasonW);
                                     }
@@ -2229,14 +2331,29 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                 if (!was_fsr) upscaler.setMode(edpe::UpscaleMode::NativeAA);
                                 cfg.upscalerBackend = 5;
                                 cfg.save();
-                            } else if (current_backend_idx == 4) {
+                            } else if (current_backend_idx == 4 && intel_available) {
+                                restartFgForSwitch();
+                                if (upscaler.setBackend(edpe::UpscalerBackend::IntelXess)) {
+                                    upscaler.setFsr4Selected(false);
+                                    upscaler.setMode(edpe::UpscaleMode::NativeAA);
+                                    cfg.upscalerBackend = 7;
+                                    cfg.save();
+                                }
+                            } else if (current_backend_idx == 5 && dittosr_available) {
+                                restartFgForSwitch();
+                                upscaler.setFsr4Selected(false);
+                                upscaler.setBackend(edpe::UpscalerBackend::DittoSr);
+                                upscaler.setMode(edpe::UpscaleMode::NativeAA);
+                                cfg.upscalerBackend = 6;
+                                cfg.save();
+                            } else if (current_backend_idx == 6) {
                                 restartFgForSwitch();
                                 upscaler.setFsr4Selected(false);
                                 upscaler.setBackend(edpe::UpscalerBackend::BasicTaa);
                                 upscaler.setMode(edpe::UpscaleMode::NativeAA);
                                 cfg.upscalerBackend = 4;
                                 cfg.save();
-                            } else if (current_backend_idx == 5) {
+                            } else if (current_backend_idx == 7) {
                                 restartFgForSwitch();
                                 upscaler.setFsr4Selected(false);
                                 upscaler.setBackend(edpe::UpscalerBackend::Taa);
@@ -2256,6 +2373,8 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             amd_active = (upscaler.getBackend() == edpe::UpscalerBackend::AmdFsr);
                             taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::Taa);
                             basic_taa_active = (upscaler.getBackend() == edpe::UpscalerBackend::BasicTaa);
+                            dittosr_active = (upscaler.getBackend() == edpe::UpscalerBackend::DittoSr);
+                            intel_active = (upscaler.getBackend() == edpe::UpscalerBackend::IntelXess);
                             ContextCensusRefreshMipLodBias();
                             edpe::PerfTracker::instance().updateCachedStats();
                         }
@@ -2277,6 +2396,12 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             if ((!fsr4_available || (upscaler.isFsr4Selected() && !upscaler.isFsr4Running())) && fsr4_reason[0]) {
                                 ImGui::TextDisabled("AMD FSR 4.1.2 reason: %ls", fsr4_reason);
                             }
+                        }
+                        if (!intel_available) {
+                            ImGui::TextDisabled("Intel XeSS reason: %ls",
+                                upscaler.getBackendUnavailableReason(edpe::UpscalerBackend::IntelXess));
+                        } else if (intel_active) {
+                            ImGui::TextDisabled("Active Intel provider: %s", upscaler.describeIntelProvider().c_str());
                         }
 
                         if (nvidia_active) {
@@ -2363,8 +2488,98 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                             setItemTooltipAllowDisabled("Controls FSR history weight drop during camera motion. 0.50 (default) balances stability and foliage anti-ghosting; 0.00 keeps maximum history, 1.00 = FSR SDK default.");
                         }
 
+                        if (dittosr_active) {
+                            const char* ditto_presets[] = {
+                                "Stability (Recommended - Thin-Line Lock)",
+                                "Default (DittoSR 0.7.0)",
+                                "Motion (Crisp / Fast Response)"
+                            };
+                            int curPreset = std::clamp(cfg.dittoSrPreset, 0, 2);
+                            if (ImGui::Combo("DittoSR Preset", &curPreset, ditto_presets, IM_ARRAYSIZE(ditto_presets))) {
+                                cfg.dittoSrPreset = curPreset;
+                                cfg.dittoSrFrameWeight = (curPreset == 0) ? 1.00f : (curPreset == 1) ? 2.00f : 3.00f;
+                                ContextCensusApplyDittoSrSettings();
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled("Stability protects 1-2px lines and reduces static jitter shimmer. Default uses upstream DittoSR 0.7.0 tuning. Motion prioritizes fast response.");
+
+                            const float presetDefaultFw = (cfg.dittoSrPreset == 0) ? 1.00f : (cfg.dittoSrPreset == 1) ? 2.00f : 3.00f;
+                            float curFw = cfg.dittoSrFrameWeight;
+                            if (sliderFloat("DittoSR Frame Weight", &curFw, 0.25f, 4.00f, "%.2f", mStyle, uiScale)) {
+                                cfg.dittoSrFrameWeight = std::clamp(curFw, 0.25f, 4.00f);
+                                ContextCensusApplyDittoSrSettings();
+                            }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            if (std::fabs(curFw - presetDefaultFw) > 0.01f) {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Reset##DittoFw")) {
+                                    cfg.dittoSrFrameWeight = presetDefaultFw;
+                                    ContextCensusApplyDittoSrSettings();
+                                    cfg.save();
+                                }
+                            }
+                            setItemTooltipAllowDisabled("New frame share multiplier (0.25..4.00). Lower is steadier on 1-2px details; higher is crisper in motion.");
+
+                            const char* sharpen_modes[] = { "CAS (Default)", "RCAS (Robust)", "Off" };
+                            int curSm = std::clamp(cfg.dittoSrSharpenMode, 0, 2);
+                            if (ImGui::Combo("DittoSR Sharpen Filter", &curSm, sharpen_modes, IM_ARRAYSIZE(sharpen_modes))) {
+                                cfg.dittoSrSharpenMode = curSm;
+                                ContextCensusApplyDittoSrSettings();
+                                cfg.save();
+                            }
+
+                            bool autoAs = (cfg.dittoSrAntiShimmer < 0.0f);
+                            if (toggleSwitch("DittoSR Anti-Shimmer Auto", &autoAs, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.dittoSrAntiShimmer = autoAs ? -1.0f : 0.60f;
+                                ContextCensusApplyDittoSrSettings();
+                                cfg.save();
+                            }
+                            if (!autoAs) {
+                                float curAs = std::clamp(cfg.dittoSrAntiShimmer, 0.0f, 0.90f);
+                                if (sliderFloat("DittoSR Anti-Shimmer", &curAs, 0.0f, 0.90f, "%.2f", mStyle, uiScale)) {
+                                    cfg.dittoSrAntiShimmer = std::clamp(curAs, 0.0f, 0.90f);
+                                    ContextCensusApplyDittoSrSettings();
+                                }
+                                if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            }
+
+                            bool hist10 = cfg.dittoSrHistory10Bit;
+                            if (toggleSwitch("DittoSR 10-bit History (RGB10A2)", &hist10, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.dittoSrHistory10Bit = hist10;
+                                ContextCensusApplyDittoSrSettings();
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled("Stores temporal history in RGB10A2 (half bandwidth) instead of RGBA16F.");
+
+                            if (cfg.devMode) {
+                                const char* ditto_dbg[] = { "Off", "Motion", "New Frame Share", "Stability", "Clip / Cut / Conf" };
+                                int curDbg = std::clamp(cfg.dittoSrDebugView, 0, 4);
+                                if (ImGui::Combo("DittoSR Debug View (DEV)", &curDbg, ditto_dbg, IM_ARRAYSIZE(ditto_dbg))) {
+                                    cfg.dittoSrDebugView = curDbg;
+                                    ContextCensusApplyDittoSrSettings();
+                                    cfg.save();
+                                }
+                            }
+                        }
+
                         if (!backend_active) ImGui::BeginDisabled();
-                        if (taa_active) {
+                        if (dittosr_active) {
+                            float curDSharp = cfg.dittoSrSharpness;
+                            if (sliderFloat("DittoSR Sharpness", &curDSharp, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
+                                cfg.dittoSrSharpness = std::clamp(curDSharp, 0.0f, 1.0f);
+                                ContextCensusApplyDittoSrSettings();
+                            }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) cfg.save();
+                            if (std::fabs(curDSharp - 0.60f) > 0.005f) {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Reset##DittoSharp")) {
+                                    cfg.dittoSrSharpness = 0.60f;
+                                    ContextCensusApplyDittoSrSettings();
+                                    cfg.save();
+                                }
+                            }
+                            setItemTooltipAllowDisabled("0.00 = soft, 0.60 = as reconstructed (default, skips CAS pass), 1.00 = sharpened.");
+                        } else if (taa_active) {
                             float curRcas = cfg.taaRcasSharpness;
                             if (sliderFloat("Modded TAA RCAS Sharpness", &curRcas, 0.0f, 1.0f, "%.2f", mStyle, uiScale)) {
                                 cfg.taaRcasSharpness = std::clamp(curRcas, 0.0f, 1.0f);
@@ -2458,6 +2673,42 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         }
                         if (!backend_active) ImGui::EndDisabled();
 
+                        {
+                            bool optStations = cfg.optimizedStationsEnabled;
+                            if (toggleSwitch("Optimized Stations (Hangar Culling)", &optStations, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.optimizedStationsEnabled = optStations;
+                                edpe::station_opt::setEnabled(optStations);
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Culls exterior geometry and skips the deferred sun lighting pass while docked inside a closed hangar (stations, outposts, fleet carriers).");
+
+                            ImGui::Indent(14.0f * uiScale);
+                            if (!cfg.optimizedStationsEnabled) ImGui::BeginDisabled();
+                            bool optSunShadows = cfg.optimizedStationSunShadowsEnabled;
+                            if (toggleSwitch("Skip Sun Shadow Cascade in Hangar", &optSunShadows, mStyle.useSwitches, mStyle, uiScale)) {
+                                cfg.optimizedStationSunShadowsEnabled = optSunShadows;
+                                edpe::station_opt::setSunShadowsEnabled(optSunShadows);
+                                cfg.save();
+                            }
+                            setItemTooltipAllowDisabled(
+                                "Skips the D16 sun shadow cascade draws while sealed inside a closed hangar by clearing the shadow map to occluded depth.");
+                            if (!cfg.optimizedStationsEnabled) ImGui::EndDisabled();
+                            if (cfg.devMode) {
+                                const auto st = edpe::station_opt::getDebugStatus();
+                                ImGui::TextDisabled(
+                                    "StationOpt: %s (%s) hooks=%d pad=0x%llX shell=0x%llX rigVeto=%llu shadowSkip=%llu",
+                                    st.sealed ? "Sealed" : "Unsealed",
+                                    edpe::station_opt::releaseReasonName(st.lastReason),
+                                    st.hooksInstalled ? 1 : 0,
+                                    static_cast<unsigned long long>(st.ownPadAddr),
+                                    static_cast<unsigned long long>(st.shellAddr),
+                                    static_cast<unsigned long long>(st.rigVetoes),
+                                    static_cast<unsigned long long>(st.shadowDrawsSkipped));
+                            }
+                            ImGui::Unindent(14.0f * uiScale);
+                        }
+
                         if (!backend_active) ImGui::BeginDisabled();
                         float curMipOffset = cfg.mipLodBiasOffset;
                         if (sliderFloat("Texture MIP Bias Offset", &curMipOffset, -2.0f, 2.0f, "%.2f", mStyle, uiScale)) {
@@ -2496,6 +2747,13 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         TextDisabledWrapped("Separates Pass 35 ship cockpit holographic HUD from the upscaled scene");
                         if (!preserve_ui) ImGui::EndDisabled();
                         ImGui::Unindent(14.0f * uiScale);
+
+                        bool bloom_dither = ContextCensusGetBloomDither();
+                        if (toggleSwitch("Smooth Bloom Gradients (Dither)", &bloom_dither, mStyle.useSwitches, mStyle, uiScale)) {
+                            ContextCensusSetBloomDither(bloom_dither);
+                            cfg.save();
+                        }
+                        TextDisabledWrapped("Applies temporal TPDF dither before 8-bit output to remove dark bloom banding");
                     }
                     endCard(mStyle, uiScale);
                 };
@@ -2612,9 +2870,15 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                                         fgTel.renderedFps > 0.0f ? fgTel.renderedFps : cached_tel.fps,
                                         fgTel.presentedFps > 0.0f ? fgTel.presentedFps : cached_tel.fps,
                                         fgTel.generatedFramesThisCycle);
-                            ImGui::Text("Total Generated: %llu | D3D12 Copy: %.2f ms",
+                            ImGui::Text("Total Generated: %llu | D3D12 Copy: %.2f ms | FG Prep: %.2f ms",
                                         static_cast<unsigned long long>(fgTel.totalGeneratedFrames),
-                                        fgTel.d3d12CopyMs);
+                                        fgTel.d3d12CopyMs,
+                                        fgTel.d3d12PrepareMs);
+                            if (fgTel.inGameVsyncActive) {
+                                ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarn);
+                                ImGui::TextWrapped("Warning: In-game Vertical Sync (VSync) is ON. Disable VSync in Elite's Graphics -> Display settings to avoid half-rate / 60 Hz locks with Frame Generation.");
+                                ImGui::PopStyleColor();
+                            }
                         } else if (fgTel.statusMessage[0] != L'\0' && wcscmp(fgTel.statusMessage, L"Off") != 0) {
                             ImGui::TextColored(pal.statusWarn, "FG Notice: %ls", fgTel.statusMessage);
                         }
@@ -2738,7 +3002,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if ((isDrawer || ui.active_tab == 1)) {
                 const bool showTonemapCard = matchesFilter("ingame cockpit hud tonemapping uilayer brightness contrast gamma backdrop atten");
                 const bool showDancerCard = matchesFilter("dancer gangnam loading screen hologram spin speed");
-                drawDrawerSection("HUD & VISUALS", showTonemapCard || showDancerCard);
+                const bool showDiscordCard = matchesFilter("discord rpc rich presence activity status details upscaler");
+                const bool showUpdateCard = matchesFilter("update notification version github nexus download f1 check");
+                drawDrawerSection("HUD & VISUALS", showTonemapCard || showDancerCard || showDiscordCard || showUpdateCard);
 
                 if (showTonemapCard) {
                     if (isDrawer) ++drawerMatchedCards;
@@ -2804,6 +3070,110 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                         ImGui::TextDisabled("Replaced draws: %llu (asset: %s)",
                             static_cast<unsigned long long>(dancer.replacedDrawCount()),
                             dancer.isAssetReady() ? "loaded" : "idle");
+                    }
+                    endCard(mStyle, uiScale);
+                }
+
+                if (showDiscordCard) {
+                    if (isDrawer) ++drawerMatchedCards;
+                    auto& rpc = edpe::DiscordRpc::instance();
+                    const edpe::DiscordRpcStatus rpcStatus = rpc.status();
+                    const ImVec4 rpcBadgeCol =
+                        (rpcStatus == edpe::DiscordRpcStatus::Connected) ? pal.statusGood :
+                        (rpcStatus == edpe::DiscordRpcStatus::WaitingForDiscord) ? pal.statusWarn :
+                        pal.textMuted;
+                    if (beginCard("card_discord_rpc", "Discord Rich Presence", mStyle, uiScale, rpc.statusText(), rpcBadgeCol)) {
+                        auto buildDiscordPresence = [&]() {
+                            const auto& diag = upscaler.getDiagnostics();
+                            const auto fgTel = edpe::FgRuntime::instance().telemetry();
+                            edpe::DiscordPresenceInfo info;
+                            info.enabled = cfg.discordRpcEnabled;
+                            info.showDetails = cfg.discordRpcShowDetails;
+                            info.backend = upscaler.getBackend();
+                            info.mode = upscaler.getMode();
+                            info.fsr4Active = upscaler.isFsr4Running();
+                            info.fgBackend = fgTel.active ? fgTel.activeBackend : edpe::FrameGenerationBackend::Off;
+                            info.fgMultiplier = fgTel.active ? fgTel.presentedFramesThisCycle : 1u;
+                            info.renderWidth = diag.renderWidth;
+                            info.renderHeight = diag.renderHeight;
+                            info.outputWidth = diag.outputWidth;
+                            info.outputHeight = diag.outputHeight;
+                            if ((info.outputWidth == 0 || info.outputHeight == 0) && swap_chain) {
+                                DXGI_SWAP_CHAIN_DESC scDesc{};
+                                if (SUCCEEDED(swap_chain->GetDesc(&scDesc))) {
+                                    info.outputWidth = scDesc.BufferDesc.Width;
+                                    info.outputHeight = scDesc.BufferDesc.Height;
+                                }
+                            }
+                            return info;
+                        };
+
+                        if (toggleSwitch("Enable Discord Rich Presence", &cfg.discordRpcEnabled, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                            rpc.update(buildDiscordPresence());
+                        }
+                        if (!cfg.discordRpcEnabled) ImGui::BeginDisabled();
+                        if (toggleSwitch("Show Upscaler & Resolution Details", &cfg.discordRpcShowDetails, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                            rpc.update(buildDiscordPresence());
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                            ImGui::SetTooltip("Off (default): shows EDPE version, session timer, and download links.\nOn: also shows active upscaler, Frame Generation, and resolution.");
+                        }
+                        if (!cfg.discordRpcEnabled) ImGui::EndDisabled();
+
+                        const edpe::DiscordPresenceInfo previewInfo = buildDiscordPresence();
+                        const std::string previewState = edpe::formatDiscordState(edpe::kVersion);
+                        const std::string previewDetails = edpe::formatDiscordDetails(previewInfo);
+                        std::string previewLine = "Activity: ";
+                        if (!previewDetails.empty()) {
+                            previewLine += previewDetails;
+                            previewLine += "  |  ";
+                        }
+                        previewLine += previewState;
+                        TextDisabledWrapped(previewLine.c_str());
+                    }
+                    endCard(mStyle, uiScale);
+                }
+
+                if (showUpdateCard) {
+                    if (isDrawer) ++drawerMatchedCards;
+                    auto& upd = edpe::UpdateChecker::instance();
+                    const auto updStatus = upd.status();
+                    const ImVec4 updBadgeCol =
+                        (updStatus == edpe::UpdateCheckStatus::UpdateAvailable) ? pal.statusWarn :
+                        (updStatus == edpe::UpdateCheckStatus::UpToDate) ? pal.statusGood :
+                        (updStatus == edpe::UpdateCheckStatus::Failed) ? pal.statusCrit :
+                        pal.textMuted;
+                    if (beginCard("card_updates", "Updates", mStyle, uiScale, upd.statusText(), updBadgeCol)) {
+                        if (toggleSwitch("Check for Updates on Startup", &cfg.checkForUpdates, mStyle.useSwitches, mStyle, uiScale)) {
+                            cfg.save();
+                        }
+                        const auto distSource = cfg.distributionNexus
+                            ? edpe::DistributionSource::NexusMods
+                            : edpe::DistributionSource::GitHub;
+                        const std::string latestVer = upd.latestVersion();
+                        if (!latestVer.empty()) {
+                            ImGui::TextColored(pal.textSecondary, "Current: %s  |  Latest: %s (%s)",
+                                edpe::kVersion, latestVer.c_str(), edpe::distributionSourceLabel(distSource));
+                        } else {
+                            ImGui::TextColored(pal.textSecondary, "Current: %s  |  Channel: %s",
+                                edpe::kVersion, edpe::distributionSourceLabel(distSource));
+                        }
+                        if (updStatus == edpe::UpdateCheckStatus::UpdateAvailable) {
+                            const std::string dlUrl = upd.downloadUrl();
+                            char btnLabel[128]{};
+                            std::snprintf(btnLabel, sizeof(btnLabel), "Download %s (%s)",
+                                latestVer.c_str(), edpe::distributionSourceLabel(distSource));
+                            if (ImGui::Button(btnLabel)) {
+                                ShellExecuteA(nullptr, "open", dlUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                            }
+                        }
+                        if (cfg.devMode) {
+                            if (ImGui::Button("Preview Update Popup (7s)")) {
+                                upd.triggerPreviewPopup(distSource);
+                            }
+                        }
                     }
                     endCard(mStyle, uiScale);
                 }
@@ -3410,7 +3780,7 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             if ((isDrawer || ui.active_tab == 4)) {
                 auto& rdoc = edpe::RenderDocBridge::instance();
                 rdoc.refresh();
-                const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg");
+                const bool showDbgViewCard = matchesFilter("debug view subpixel jitter motion class fg dlss-g diagnostics depth separation camerafar hudless lifecycle mvec scale proj fence");
                 const bool showDbgKeysCard = matchesFilter("profiler keybinds shortcuts f5 f7 f9");
                 const bool showRdocCard = (rdoc.isAvailable() || rdoc.isVulkanLayerActive() || cfg.devMode) &&
                     matchesFilter("renderdoc capture annotations vulkan replay");
@@ -3708,24 +4078,45 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
                 ImGui::TextColored(pal.textMuted, "F5: menu  |  F7: HUD  |  Auto-saved");
                 ImGui::SameLine();
 
+                const char* donateLabel = "Donate";
+                const char* donateUrl = "https://donatr.ee/filispeen";
                 const char* authorLabel = "by FILISPEEN";
                 const char* authorUrl = "https://github.com/filispeen/EDPE";
+                const float donateWidth = ImGui::CalcTextSize(donateLabel).x;
                 const float authorWidth = ImGui::CalcTextSize(authorLabel).x;
-                if (ImGui::GetContentRegionAvail().x > authorWidth + 8.0f) {
-                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - authorWidth);
+                const float dotR = 1.6f * uiScale;
+                const float sepPad = 6.0f * uiScale;
+                const float dotSpan = sepPad * 2.0f + dotR * 2.0f;
+                const float rightBlockWidth = donateWidth + dotSpan + authorWidth;
+                if (ImGui::GetContentRegionAvail().x > rightBlockWidth + 8.0f) {
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - rightBlockWidth);
                 }
-                ImGui::TextColored(pal.accentPrimary, "%s", authorLabel);
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    const ImVec2 pMin = ImGui::GetItemRectMin();
-                    const ImVec2 pMax = ImGui::GetItemRectMax();
-                    winDl->AddLine(ImVec2(pMin.x, pMax.y), ImVec2(pMax.x, pMax.y),
-                                   ImGui::ColorConvertFloat4ToU32(pal.accentHover));
-                    ImGui::SetTooltip("Open %s", authorUrl);
-                }
-                if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
-                    ShellExecuteA(nullptr, "open", authorUrl, nullptr, nullptr, SW_SHOWNORMAL);
-                }
+
+                auto drawFooterLink = [&](const char* label, const char* url) {
+                    ImGui::TextColored(pal.accentPrimary, "%s", label);
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                        const ImVec2 pMin = ImGui::GetItemRectMin();
+                        const ImVec2 pMax = ImGui::GetItemRectMax();
+                        winDl->AddLine(ImVec2(pMin.x, pMax.y), ImVec2(pMax.x, pMax.y),
+                                       ImGui::ColorConvertFloat4ToU32(pal.accentHover));
+                        ImGui::SetTooltip("Open %s", url);
+                    }
+                    if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                        ShellExecuteA(nullptr, "open", url, nullptr, nullptr, SW_SHOWNORMAL);
+                    }
+                };
+
+                drawFooterLink(donateLabel, donateUrl);
+                ImGui::SameLine(0.0f, 0.0f);
+                const ImVec2 dotPos = ImGui::GetCursorScreenPos();
+                const float lineH = ImGui::GetTextLineHeight();
+                winDl->AddCircleFilled(
+                    ImVec2(dotPos.x + sepPad + dotR, dotPos.y + lineH * 0.5f),
+                    dotR, ImGui::ColorConvertFloat4ToU32(pal.textMuted));
+                ImGui::Dummy(ImVec2(dotSpan, lineH));
+                ImGui::SameLine(0.0f, 0.0f);
+                drawFooterLink(authorLabel, authorUrl);
                 ImGui::PopFont();
             }
 
@@ -3763,6 +4154,9 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
             drawWindowBackdropAndChrome(winDl, winPos, winMax, mStyle, uiScale,
                                         wantMenuBlur ? blurTex : 0, display);
             winDl->ChannelsMerge();
+            if (wantMenuBlur && blurTex != 0) {
+                unionBlurRect(winPos.x, winPos.y, winMax.x, winMax.y);
+            }
         }
         ImGui::End();
 
@@ -3849,6 +4243,179 @@ void UiOnPresent(IDXGISwapChain* swap_chain, UINT flags) {
         }
     } // if (draw_menu)
 
+    if (show_update_popup) {
+        const auto snap = updateChecker.getPopupSnapshot();
+        if (snap.visible && snap.fadeAlpha > 0.001f) {
+            using namespace edpe::ui_theme;
+            const ImVec2 display = ImGui::GetIO().DisplaySize;
+            const float dispW = (display.x > 0.0f) ? display.x : 1920.0f;
+            const float dispH = (display.y > 0.0f) ? display.y : 1080.0f;
+            const float a = snap.fadeAlpha;
+
+            ResolvedSurfaceStyle popupStyle = app.menu;
+            popupStyle.chamferSize = (std::min)(popupStyle.chamferSize, 10.0f);
+            if (popupStyle.shape == CornerShape::Pill) {
+                popupStyle.shape = CornerShape::Rounded;
+                popupStyle.radius = 12.0f;
+            }
+            auto& pp = popupStyle.palette;
+            pp.surfaceBase.w *= a;
+            pp.surfaceRaised.w *= a;
+            pp.borderSubtle.w *= a;
+            pp.borderStrong.w *= a;
+            pp.accentBorder.w *= a;
+            pp.accentPrimary.w *= a;
+            pp.scanlineCol.w *= a;
+            pp.trackBg.w *= a;
+            pp.textPrimary.w *= a;
+            pp.textSecondary.w *= a;
+            pp.textMuted.w *= a;
+            pp.textOnAccent.w *= a;
+
+            applyImGuiStyle(ImGui::GetStyle(), s_base_imgui_style, popupStyle, uiScale);
+            ImGui::GetIO().FontGlobalScale = 1.0f;
+            ImFont* popupFont = selectFont(ui.fonts, popupStyle.font);
+            if (popupFont) {
+                ImGui::PushFont(popupFont, 0.0f);
+            }
+
+            const float margin = 18.0f * uiScale;
+            const float popupW = std::clamp(340.0f * uiScale, 260.0f, (std::max)(260.0f, dispW - 2.0f * margin));
+            float posY = margin;
+            if (show_perf) {
+                float hudRect[4]{};
+                if (edpe::PerfTracker::instance().lastOverlayRect(hudRect) &&
+                    hudRect[2] > dispW - popupW - 2.0f * margin &&
+                    hudRect[1] < 180.0f * uiScale) {
+                    posY = (std::min)(dispH - 120.0f * uiScale, hudRect[3] + 10.0f * uiScale);
+                }
+            }
+
+            ImGui::SetNextWindowPos(ImVec2(dispW - margin, posY), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+            ImGui::SetNextWindowSizeConstraints(ImVec2(popupW, 0.0f), ImVec2(popupW, dispH * 0.5f));
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, a);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * uiScale, 11.0f * uiScale));
+
+            constexpr ImGuiWindowFlags kPopupFlags =
+                ImGuiWindowFlags_NoDecoration |
+                ImGuiWindowFlags_NoInputs |
+                ImGuiWindowFlags_NoNav |
+                ImGuiWindowFlags_NoMove |
+                ImGuiWindowFlags_NoSavedSettings |
+                ImGuiWindowFlags_NoFocusOnAppearing |
+                ImGuiWindowFlags_AlwaysAutoResize |
+                ImGuiWindowFlags_NoBackground;
+
+            if (ImGui::Begin("##edpe_update_notification", nullptr, kPopupFlags)) {
+                ImDrawList* popDl = ImGui::GetWindowDrawList();
+                popDl->ChannelsSplit(2);
+                popDl->ChannelsSetCurrent(1);
+
+                const ImVec2 winPos = ImGui::GetWindowPos();
+                const float contentRight = winPos.x + popupW - 14.0f * uiScale;
+
+                // Header row: accent dot + title + version pill
+                const float lineH = ImGui::GetTextLineHeight();
+                const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+                const float dotR = 4.0f * uiScale;
+                popDl->AddCircleFilled(
+                    ImVec2(rowStart.x + dotR, rowStart.y + lineH * 0.5f),
+                    dotR, ImGui::ColorConvertFloat4ToU32(pp.accentPrimary));
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + dotR * 2.0f + 7.0f * uiScale);
+                const char* titleText = popupStyle.uppercaseHeaders
+                    ? "EDPE UPDATE AVAILABLE"
+                    : "EDPE Update Available";
+                ImGui::TextColored(pp.textPrimary, "%s", titleText);
+
+                if (!snap.latestVersion.empty()) {
+                    const ImVec2 verSz = ImGui::CalcTextSize(snap.latestVersion.c_str());
+                    const float pillPadX = 7.0f * uiScale;
+                    const float pillPadY = 2.0f * uiScale;
+                    const float pillW = verSz.x + pillPadX * 2.0f;
+                    const float pillH = verSz.y + pillPadY * 2.0f;
+                    const ImVec2 pillMin(contentRight - pillW, rowStart.y + (lineH - pillH) * 0.5f);
+                    const ImVec2 pillMax(contentRight, pillMin.y + pillH);
+                    popDl->AddRectFilled(pillMin, pillMax, ImGui::ColorConvertFloat4ToU32(pp.surfaceRaised), pillH * 0.5f);
+                    popDl->AddRect(pillMin, pillMax, ImGui::ColorConvertFloat4ToU32(pp.accentBorder), pillH * 0.5f);
+                    popDl->AddText(ImVec2(pillMin.x + pillPadX, pillMin.y + pillPadY),
+                                   ImGui::ColorConvertFloat4ToU32(pp.accentPrimary),
+                                   snap.latestVersion.c_str());
+                }
+
+                ImGui::Dummy(ImVec2(0.0f, 3.0f * uiScale));
+                ImGui::TextColored(pp.textSecondary, "Current: %s  ->  Latest: %s",
+                    snap.currentVersion.c_str(), snap.latestVersion.c_str());
+
+                ImGui::Dummy(ImVec2(0.0f, 4.0f * uiScale));
+                const ImVec2 keyPos = ImGui::GetCursorScreenPos();
+                const ImVec2 keyTextSz = ImGui::CalcTextSize("F1");
+                const float keyPadX = 6.0f * uiScale;
+                const float keyPadY = 2.0f * uiScale;
+                const float keyW = keyTextSz.x + keyPadX * 2.0f;
+                const float keyH = keyTextSz.y + keyPadY * 2.0f;
+                popDl->AddRectFilled(keyPos, ImVec2(keyPos.x + keyW, keyPos.y + keyH),
+                                     ImGui::ColorConvertFloat4ToU32(pp.accentPrimary), 4.0f * uiScale);
+                popDl->AddText(ImVec2(keyPos.x + keyPadX, keyPos.y + keyPadY),
+                               ImGui::ColorConvertFloat4ToU32(pp.textOnAccent), "F1");
+                ImGui::Dummy(ImVec2(keyW, keyH));
+                ImGui::SameLine(0.0f, 7.0f * uiScale);
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + keyPadY);
+                ImGui::PushStyleColor(ImGuiCol_Text, pp.textPrimary);
+                ImGui::TextWrapped("Press F1 to open the mod download page (%s)",
+                    edpe::distributionSourceLabel(snap.source));
+                ImGui::PopStyleColor();
+
+                ImGui::Dummy(ImVec2(0.0f, 6.0f * uiScale));
+                const ImVec2 barPos = ImGui::GetCursorScreenPos();
+                const float barW = (std::max)(40.0f, ImGui::GetContentRegionAvail().x);
+                const float barH = 3.0f * uiScale;
+                const float fillW = barW * std::clamp(snap.remainingFraction, 0.0f, 1.0f);
+                popDl->AddRectFilled(barPos, ImVec2(barPos.x + barW, barPos.y + barH),
+                                     ImGui::ColorConvertFloat4ToU32(pp.trackBg), barH * 0.5f);
+                if (fillW > 0.5f) {
+                    popDl->AddRectFilled(barPos, ImVec2(barPos.x + fillW, barPos.y + barH),
+                                         ImGui::ColorConvertFloat4ToU32(pp.accentPrimary), barH * 0.5f);
+                }
+                ImGui::Dummy(ImVec2(barW, barH));
+
+                ImGuiWindow* curPopWin = ImGui::GetCurrentWindow();
+                const ImVec2 popPad = ImGui::GetStyle().WindowPadding;
+                const ImVec2 winMax(
+                    winPos.x + popupW,
+                    (std::max)(winPos.y + 40.0f * uiScale, curPopWin->DC.CursorMaxPos.y + popPad.y));
+
+                popDl->ChannelsSetCurrent(0);
+                drawWindowBackdropAndChrome(popDl, winPos, winMax, popupStyle, uiScale,
+                                            wantPopupBlur ? blurTex : 0, display);
+                popDl->ChannelsMerge();
+                if (wantPopupBlur && blurTex != 0) {
+                    unionBlurRect(winPos.x, winPos.y, winMax.x, winMax.y);
+                }
+            }
+            ImGui::End();
+            ImGui::PopStyleVar(2);
+            if (popupFont) {
+                ImGui::PopFont();
+            }
+        }
+    }
+
+
+    static UiBlurCallbackState s_blurCbState{};
+    if (blurTex != 0 && blurBackbuffer) {
+        s_blurCbState = UiBlurCallbackState{
+            &ui.blur_pass,
+            ui.context,
+            blurBackbuffer.Get(),
+            ui.backbuffer_rtv,
+            blurRadius,
+            blurDirtyRect,
+            hasBlurDirtyRect
+        };
+        ImDrawList* bgDl = ImGui::GetBackgroundDrawList();
+        bgDl->AddCallback(runUiBlurCallback, &s_blurCbState);
+        bgDl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+    }
 
     ImGui::Render();
 
