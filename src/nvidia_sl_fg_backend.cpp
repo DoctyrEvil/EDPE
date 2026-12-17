@@ -730,6 +730,8 @@ struct NvidiaStreamlineFgBackend::Impl {
 
     StreamlineStatusSnapshot snapshot{};
 
+    bool hasCachedDlssgOpts = false;  // plain bookkeeping; read only in guarded paths (SDK-less builds compile)
+
 #if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
     SlApiTable sl;
     sl::ViewportHandle viewport{0};
@@ -739,7 +741,6 @@ struct NvidiaStreamlineFgBackend::Impl {
     sl::FrameToken* pendingNextToken = nullptr;
     uint32_t pendingNextFrameIdx = 0;
     bool hasPendingNextToken = false;
-    bool hasCachedDlssgOpts = false;
     sl::DLSSGOptions cachedDlssgOpts{};
     uint64_t setOptionsCount = 0;
     uint64_t setOptionsErrorCount = 0;
