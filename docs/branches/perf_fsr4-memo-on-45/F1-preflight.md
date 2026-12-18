@@ -1,0 +1,9 @@
+# F1 pre-flight record — v0.10.0 merge run (r20261218-114644)
+
+- Worktree: `C:\Users\maros\.local\share\opencode\worktree\0d4df1\swift-squid`, branch `perf/fsr4-memo-on-45` @ `a4a8b59774474bdf7d73a6399cbc3902d9f34bbc`, status clean.
+- Tag `v0.10.0` present (fetched with `--no-tags`, card-local choice).
+- Backup ref created: `backup/pre-v0.10.0-a4a8b59` → `a4a8b597…` (verified).
+- Pre-merge build dir (RECORDED BEFORE ctest, per card): `C:\Users\maros\.local\share\opencode\worktree\0d4df1\swift-squid\build-ninja` (Ninja Release). Plain `cmake --build` fails (`C1083 algorithm`) — shell lacks MSVC env; approved invocation: `cmd /c "vcvars64.bat && cmake --build …"` via BuildTools 2022 (`C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools`). Build exit 0 after env fix (85/85, dxgi.dll staged).
+- Dejitter baseline: `ctest --test-dir build-ninja -R upscaler_dejitter --output-on-failure | Out-File -Encoding utf8 dejitter-baseline.txt` → **exit code 8** (nonzero, expected). Log contains dejitter's own failure output: `-> FAIL: StepEdge(+jit) span exceeded 0.25` and `-> FAIL: Static 0.45px thin line flickered (span=0.1049, rms=0.0422)` (verbatim in file).
+- Harness strip set FROZEN against this baseline (closed list, V3 uses exactly this): `Test project …` line; result line form `N/N Test #NN: <name> … ***Failed  T.TT sec`; `The following tests FAILED:` block (header + ` NN - <name> (Failed)` entries); `N% tests passed, N tests failed out of N`; `Total Test time (real) = T.TT sec`. (`Errors while running CTest` is ctest's own stderr, not in the captured file.) Any harness-style line NOT in this list is RECORDED at V3, never silently dropped.
+- `EDPE_VERSION` cache-var default (`v0.10.0:CMakeLists.txt:7-8`): reads `$CACHE{EDPE_VERSION}` only when defined — no built-in default at :7-8 (empty unless cache set); effective merged version decided at merge.
