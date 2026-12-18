@@ -1,9 +1,10 @@
 #include "cobra_camera_inject.h"
 #include "crash_logger.h"
 #include "discord_rpc.h"
+#include "fg_integration.h"
 #include "frame_limiter.h"
+#include "latency_manager.h"
 #include "log.h"
-#include "plugin_host.h"
 #include "station_opt.h"
 #include "system_info.h"
 #include "update_checker.h"
@@ -20,12 +21,18 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID lpvReserved) {
         *crashPtr = 42;
 #endif
     } else if (reason == DLL_PROCESS_DETACH) {
-        edpe::PluginHost::instance().shutdownAll(lpvReserved == nullptr);
         edpe::DiscordRpc::instance().requestStop();
         edpe::UpdateChecker::instance().requestStop();
         edpe::station_opt::shutdown();
         edpe::cobra_camera::EngineHookManager::instance().shutdown();
         edpe::cobra_camera::MapFocusPoller::shutdown(lpvReserved == nullptr);
+        if (lpvReserved != nullptr) {
+            edpe::FgRuntime::instance().onProcessExit();
+            edpe::LatencyManager::instance().onProcessExit();
+        } else {
+            edpe::FgRuntime::instance().shutdown();
+            edpe::LatencyManager::instance().shutdown();
+        }
         edpe::FrameLimiter::instance().shutdown();
         EdpeLogShutdown(lpvReserved == nullptr);
         edpe::uninstallCrashLogger();
