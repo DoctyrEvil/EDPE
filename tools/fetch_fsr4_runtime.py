@@ -53,7 +53,7 @@ FFX_MARKERS = [
 AGILITY_VERSION = "1.616.1"
 AGILITY_URL = ("https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/%s/microsoft.direct3d.d3d12.%s.nupkg"
                % (AGILITY_VERSION, AGILITY_VERSION))
-AGILITY_SHA256 = "3d8f4af714947c8b64b5656f48deb08661d6a5f743d97c63766065bd633ad52e"
+AGILITY_SHA256 = "9e47f236fd3244ad88443a61f7d549eced052b42cb9bd78bbeb35a5918c25bb9"  # build/native/bin/x64/D3D12Core.dll inside the .nupkg (the package hash is 3d8f4af7...)
 AGILITY_MEMBER = "build/native/bin/x64/D3D12Core.dll"
 
 
