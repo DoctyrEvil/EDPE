@@ -75,6 +75,33 @@ at crash time.
   source; (b) manual copy from an older build archive predating Phase 17 (none of the
   retained archives is a clean v0.9.1 tag build; `89cff85`/`a4a8b59` are v0.10-era).
 
+## Workaround A live proof (2026-12-19, flip-off longplay)
+
+Session pid 2088, deployed binary `486fefc-dirty`, ini `[Latency] D3D11FlipModel=0` +
+Backend=5 (FSR 4.1.2) Mode=4, ~50 min flight, pinned `flipoff_edpe-longplay.log`:
+
+- **0 revert lines** — first session ever with zero (previous: 1-10 per session).
+  All 9 `SetFullscreenState` calls show `flip=0 hr=0x00000000`; the flip upgrade is
+  declined at creation (`d3d11_flip_model.h:106`), so the revert branch is unreachable.
+- 8 full Windowed→Fullscreen toggle pairs survived with reconstruction alive to exit:
+  skip lines only during menu starvation (streak ≤34800) and exit (`streak=10` at
+  frame 366328); `commitMainCamera used block_cam_ok` continuous frames 35231→365603.
+- FSR4 context ready 84 ms, first reconstructed frame 92.37 ms; steady-state clean.
+- Health: 0 `[WARN]`/`[ERROR]`; `cbAvg=195-205 ns` flat across 32 30-s samples;
+  `CB map-bounce auto-enabled` (slow write-combined CB reads) = mitigation working,
+  not a fault. No VRAM/eviction/timeout lines. Log carries no periodic frame stats —
+  pacing numbers would need a Capture/PresentMon run.
+
+**Verdict: workaround A proven.** Flip-off = legacy exclusive path, Cobra's own resize
+flow intact, device-lost never occurs, no observation starvation. Contrast: every
+flip-on session to date died after its first revert.
+
+## Open ideas (user, next exploration)
+
+Branch state: `perf/fsr4-memo-on-45` @ `b1c10a7`, working tree clean, nothing pushed.
+Game ini: FSR4 Perf + `D3D11FlipModel=0` (workaround A live). Deployed binary still
+`486fefc-dirty`; `d125de3` revert not deployed (retry code inert with flip off).
+
 ## Revert record
 
 `486fefc` reverted by `git revert` (revert commit recorded below) — branch keeps the
