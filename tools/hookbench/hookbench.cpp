@@ -129,6 +129,23 @@ struct Options {
                       // runs so hookbench stays on screen long enough for PresentMon to record frames. 0 = no sleep.
     int heartbeatFrames = 0;  // --heartbeat N: every N frames, print "frame <n> fg=<0|1> present_ms=<x>" to stdout
                               // and flush. For capture runs so the agent can see progress and detect hangs. 0 = off.
+    // Flip-revert mechanism probes (diff catalog F-1.2/F-5.1/F-5.2/F-5.3): reproduce Cobra's
+    // borderless mode churn game-free on the bench's own flip swapchain.
+    int sfsChurnFrames = 0;   // --sfs-churn N: every N frames, SetFullscreenState(FALSE) then (TRUE),
+                              // the exact Cobra menu re-entry pair from the bad-era logs. 0 = off.
+    int resizeChurnFrames = 0; // --resize-churn N: every N frames, ResizeBuffers(0,0,0,UNKNOWN,0) after
+                              // an SFS pair, the call EDPE's recovery makes and Cobra's resize does. 0 = off.
+    bool borderless = false;  // --borderless 1: borderless-maximized window (WS_POPUP over the monitor
+                              // work area excluded -> full monitor), matching the game's window state.
+    bool bitblt = false;      // --bitblt 1: create the swapchain as DXGI_SWAP_EFFECT_DISCARD BufferCount=1
+                              // (Cobra's real request). With [Latency] D3D11FlipModel=0 EDPE leaves it a
+                              // true bitblt chain: isolates "observer+SFS-hook on plain chain" from the
+                              // flip upgrade (diff-catalog ARM 8).
+    bool keepExclusive = false; // --keep-exclusive 1: SFS churn ends each cycle in TRUE (exclusive),
+                              // mirroring the game's log sequence exactly; default returns to FALSE
+                              // (borderless) because a small window cannot re-enter exclusive (0x887A0022).
+    bool cobraResize = false;   // --cobra-resize 1: after the SFS pair, ResizeBuffers(1, SRGB) —
+                              // Cobra-shaped args exercising EDPE's resize-param/format sanitize.
 };
 
 bool parseMix(const std::wstring& text);
@@ -215,6 +232,12 @@ bool parseArgs(int argc, wchar_t** argv, Options& o) {
         else if (a == L"--fg-present") { if (!nextInt(L"--fg-present", o.fgPresentFrames)) return false; }
         else if (a == L"--sleep-ms") { if (!nextInt(L"--sleep-ms", o.sleepMs)) return false; }
         else if (a == L"--heartbeat") { if (!nextInt(L"--heartbeat", o.heartbeatFrames)) return false; }
+        else if (a == L"--sfs-churn") { if (!nextInt(L"--sfs-churn", o.sfsChurnFrames)) return false; }
+        else if (a == L"--resize-churn") { if (!nextInt(L"--resize-churn", o.resizeChurnFrames)) return false; }
+        else if (a == L"--borderless") { int v = 0; if (!nextInt(L"--borderless", v)) return false; o.borderless = v != 0; }
+        else if (a == L"--bitblt") { int v = 0; if (!nextInt(L"--bitblt", v)) return false; o.bitblt = v != 0; }
+        else if (a == L"--keep-exclusive") { int v = 0; if (!nextInt(L"--keep-exclusive", v)) return false; o.keepExclusive = v != 0; }
+        else if (a == L"--cobra-resize") { int v = 0; if (!nextInt(L"--cobra-resize", v)) return false; o.cobraResize = v != 0; }
         else if (a == L"--version") o.showVersion = true;
         else if (a == L"--self-test") o.selfTest = true;
         else if (a == L"--mix") {
@@ -509,7 +532,7 @@ bool failHr(const wchar_t* what, HRESULT hr) {
     return false;
 }
 
-bool createScene(Scene& s, HWND window, bool sceneMrt) {
+bool createScene(Scene& s, HWND window, bool sceneMrt, bool bitblt) {
     // Highest available feature level (the game's request). Pinning FL11_0 caps the device at
     // SM5.1: EDPE's FSR 3.1.2 backend then fails CreateComputeShader (0x8000000d) and
     // reconstruction never evaluates. Probing the real level makes the backend available, or
@@ -532,10 +555,12 @@ bool createScene(Scene& s, HWND window, bool sceneMrt) {
     desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = 2;
+    desc.BufferCount = bitblt ? 1 : 2;
     desc.OutputWindow = window;
     desc.Windowed = TRUE;
-    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    // --bitblt 1: Cobra's real request shape (DISCARD, single buffer); EDPE either upgrades it
+    // (D3D11FlipModel=1) or leaves the plain chain (D3D11FlipModel=0) for the ARM 8 isolation.
+    desc.SwapEffect = bitblt ? DXGI_SWAP_EFFECT_DISCARD : DXGI_SWAP_EFFECT_FLIP_DISCARD;
     const HRESULT hr = factory->CreateSwapChain(s.device, &desc, &s.swap);
     factory->Release();
     if (FAILED(hr)) return failHr(L"CreateSwapChain", hr);
@@ -1082,7 +1107,52 @@ PhaseResult runPhase(Scene& s, Phase p, const Options& o, Cursor& c) {
     const bool fgOn = s.testFgPresent != nullptr && o.fgPresentFrames > 0;
     int fgAge = -1;
     int mapsSpent = 0;  // maps issued this frame outside the timed body (replay cb1)
+    // SFS/resize churn: mirrors the bad-era log sequence per cycle:
+    //   SetFullscreenState(FALSE) hr, SetFullscreenState(TRUE) hr[, ResizeBuffers(0,0,0,UNKNOWN,0) hr]
+    // Device-lost at any step is logged and fails the run (same gate as Present below).
+    const auto reportChurnHr = [&](const wchar_t* what, HRESULT hr, int frame) {
+        std::fwprintf(stderr, L"[churn] %ls hr=0x%08lx frame=%d\n", what,
+                      static_cast<unsigned long>(hr), frame);
+        std::fflush(stderr);
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+            hr == 0x887A0001 /*DXGI_ERROR_INVALID_CALL-adjacent device lost*/ ||
+            FAILED(hr)) {
+            std::fwprintf(stderr, L"churn call %ls failed 0x%08lx at frame %d (device lost or mode refused)\n",
+                          what, static_cast<unsigned long>(hr), frame);
+            std::fflush(stderr);
+            TerminateProcess(GetCurrentProcess(), 11);
+        }
+    };
     for (int f = 0; f < o.warmup + o.frames; ++f) {
+        // --cobra-resize without churn flags: standalone cycle (F-1.2/F-5.5 healthy-chain test).
+        if (o.cobraResize && o.sfsChurnFrames == 0 && o.resizeChurnFrames == 0 && s.swap &&
+            f >= o.warmup && (f - o.warmup) % 30 == 0) {
+            const HRESULT hr = s.swap->ResizeBuffers(1, 0, 0, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0);
+            std::fwprintf(stderr, L"[churn] ResizeBuffers(1,SRGB) hr=0x%08lx frame=%d\n",
+                          static_cast<unsigned long>(hr), f);
+            std::fflush(stderr);
+        }
+        if ((o.sfsChurnFrames > 0 || o.resizeChurnFrames > 0) && s.swap &&
+            f >= o.warmup && f % (o.sfsChurnFrames > 0 ? o.sfsChurnFrames : o.resizeChurnFrames) == 0) {
+            reportChurnHr(L"SetFullscreenState(FALSE)", s.swap->SetFullscreenState(FALSE, nullptr), f);
+            reportChurnHr(L"SetFullscreenState(TRUE)", s.swap->SetFullscreenState(TRUE, nullptr), f);
+            // The game's chain is borderless: default returns to FALSE after the pair (a small window
+            // cannot hold exclusive: 0x887A0022). --keep-exclusive 1 stays in TRUE, the game's exact
+            // end-of-churn state.
+            if (!o.keepExclusive) s.swap->SetFullscreenState(FALSE, nullptr);
+            if (o.resizeChurnFrames > 0) {
+                reportChurnHr(L"ResizeBuffers", s.swap->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, 0), f);
+            }
+            // Cobra-shaped resize (diff-catalog F-1.2/F-5.5): explicit bufferCount=1 + SRGB format,
+            // the args EDPE's sanitize is supposed to rewrite (>=2 buffers, typeless format).
+            // EDPE logs the sanitized params ("game ResizeBuffers count=..."); expect buf>=2.
+            if (o.cobraResize) {
+                const HRESULT hr = s.swap->ResizeBuffers(1, 0, 0, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0);
+                std::fwprintf(stderr, L"[churn] ResizeBuffers(1,SRGB) hr=0x%08lx frame=%d\n",
+                              static_cast<unsigned long>(hr), f);
+                std::fflush(stderr);
+            }
+        }
         // FG teardown stub: every fgCycleFrames frames, live for a few frames then destroy.
         if (o.fgCycleFrames > 0 && parent) {
             if (!overlay && f % o.fgCycleFrames == 0) {
@@ -1256,8 +1326,23 @@ int wmain(int argc, wchar_t** argv) {
     // 16:9 client area (256x144): EDPE's isMainSceneMrtDepth rejects a square G-buffer when the
     // swapchain is landscape (outW>outH && depth square -> false), so the captured 16:9 main
     // camera could never latch in replay. A landscape swapchain makes the square-vs-aspect gate pass.
-    const HWND window = CreateWindowExW(0, wc.lpszClassName, L"EDPE hookbench", WS_OVERLAPPEDWINDOW,
-                                        40, 40, 272, 185, nullptr, nullptr, wc.hInstance, nullptr);
+    // --borderless 1: WS_POPUP covering the primary monitor exactly = borderless-maximized,
+    // the game's window state (the flip-revert failure only exists in that state).
+    HWND window = nullptr;
+    if (o.borderless) {
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm)) {
+            std::fwprintf(stderr, L"EnumDisplaySettings failed for --borderless\n");
+            return 3;
+        }
+        window = CreateWindowExW(0, wc.lpszClassName, L"EDPE hookbench", WS_POPUP,
+                                 dm.dmPosition.x, dm.dmPosition.y, dm.dmPelsWidth, dm.dmPelsHeight,
+                                 nullptr, nullptr, wc.hInstance, nullptr);
+    } else {
+        window = CreateWindowExW(0, wc.lpszClassName, L"EDPE hookbench", WS_OVERLAPPEDWINDOW,
+                                 40, 40, 272, 185, nullptr, nullptr, wc.hInstance, nullptr);
+    }
     if (!window) return 3;
     ShowWindow(window, SW_SHOWNOACTIVATE);
 
@@ -1281,7 +1366,7 @@ int wmain(int argc, wchar_t** argv) {
     s.viewmodelDraws = o.viewmodelDraws;
     s.instancedDraws = o.instancedDraws;
     s.sceneMrt = o.sceneMrt;
-    if (!createScene(s, window, o.sceneMrt)) return 4;
+    if (!createScene(s, window, o.sceneMrt, o.bitblt)) return 4;
 
     // Which dxgi.dll is loaded, and whether EDPE replaced the context's vtable entries.
     const HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
