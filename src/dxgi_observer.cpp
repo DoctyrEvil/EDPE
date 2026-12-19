@@ -230,7 +230,7 @@ bool tryRecoverFlipSwapChainAfterFullscreen(IDXGISwapChain* swap_chain, HookTabl
 
     if (tbl->flipUpgraded && exclusiveFs) {
         const auto origSetFs = reinterpret_cast<SetFullscreenStateFn>(tbl->original[kSetFullscreenState]);
-        const HRESULT setFsHr = origSetFs(swap_chain, FALSE, nullptr);
+        origSetFs(swap_chain, FALSE, nullptr);
         exclusiveFs = false;
         s_observedExclusiveFullscreen.store(false, std::memory_order_release);
         tbl->needsResizeAfterFullscreen = false;
@@ -239,23 +239,6 @@ bool tryRecoverFlipSwapChainAfterFullscreen(IDXGISwapChain* swap_chain, HookTabl
             L"EDPE: PRES-01 post-SetFullscreenState ResizeBuffers failed (hr=0x%08X); reverted to Borderless to prevent freeze (set [Latency] D3D11FlipModel=0 for legacy Exclusive Fullscreen)",
             static_cast<unsigned>(rzHr));
         EdpeLog(msg);
-        if (SUCCEEDED(setFsHr)) {
-            const HRESULT retryHr = origResize(swap_chain, 0, 0, 0, DXGI_FORMAT_UNKNOWN, rFlags);
-            if (SUCCEEDED(retryHr)) {
-                ++tbl->resizeGen;
-                wchar_t recMsg[160]{};
-                swprintf_s(recMsg,
-                    L"EDPE: PRES-01 borderless revert resize recovered (gen=%llu)",
-                    static_cast<unsigned long long>(tbl->resizeGen));
-                EdpeLog(recMsg);
-            } else {
-                wchar_t failMsg[160]{};
-                swprintf_s(failMsg,
-                    L"EDPE: PRES-01 borderless revert resize retry failed (hr=0x%08X)",
-                    static_cast<unsigned>(retryHr));
-                EdpeLog(failMsg);
-            }
-        }
         return true;
     }
 
