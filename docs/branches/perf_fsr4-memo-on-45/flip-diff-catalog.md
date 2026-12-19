@@ -8,7 +8,7 @@ facts** (true behaviors worth stating in the upstream issue, not suspects) → *
 churn arms ([hookbench-churn-results.md](hookbench-churn-results.md), arms 1–24, 2026-12-19).
 
 Bottom line: **one mechanism (F-5.2+F-5.3) on top of one ingredient (F-1.1), one open
-question (F-5.1)**. Everything else is fact, residual, or eliminated.
+question: none left — F-5.1 cleared by arms 25/26)**. Everything else is fact, residual, or eliminated.
 
 Bad-session runtime context (from preserved logs): `flip=1 tearing=1 waitable=0`, FG off,
 Latency Mode=0 (off), MaxFrameLatency=0, VrrAutoCap=0, StandDownOnLoading=1 (default),
@@ -24,9 +24,13 @@ GameFpsLimit=0.
 
 ## Open question — last untested score-3
 
+**Closed (arms 25/26, 2026-12-19):** `EDPE_SFS_PRE_NOTIFY=0` kill-switch A/B, 16 runs per arm +
+system-dxgi control — survival OFF 2/16 vs ON 1/16 vs system 1/8: the run-to-run variable is the
+platform's `0x887A0022` re-entry refusal, EDPE-independent; pre-notify shows no effect on survival
+or recovery outcome. Moved to Peripheral facts as cleared.
+
 | # | Finding | Active when | Evidence status |
 |---|---|---|---|
-| F-5.1 (96d374c) | New hook `observedSetFullscreenState` (slot 10): pre-notifies Ui/FG/FrameLimiter/LatencyManager/Census, forwards, logs, and on success with unchanged resizeGen sets `needsResizeAfterFullscreen` | flip/nativeFlip (flag gated) but pre-notify runs for ALL swapchains | **3** — new interception of the exact call that device-lost-proves fatal; note: EDPE pre-notifies BEFORE Cobra's SFS reaches DXGI — Open: churn failure identical without EDPE (arm 12), so pre-notify is not the poison source; residual game-side question untested |
 
 
 ## Peripheral facts — true behaviors to state in the upstream issue (not suspects)
@@ -37,6 +41,7 @@ GameFpsLimit=0.
 | F-1.2 (fe83017) | `sanitizeD3d11FlipResizeParams`: rewrites Cobra's ResizeBuffers args — forces bufferCount≥2, sets/clears ALLOW_TEARING flag | flip=1 | **3** — EDPE changes game-supplied resize params — sanitize **proven live and correct** (arm 20: `count=2 format=28` from Cobra's buf=1+SRGB; arm 21: raw platform rejects those args `E_INVALIDARG` without EDPE). Demoted as failure cause: it *fixes* args; the post-SFS `0x887A` poison is arg-independent and even hits bitblt (arm 23) |
 | F-5.5 (96d374c) | `sanitizeD3d11FlipResizeFormat`: rewrites Cobra resize format SRGB→typeless (R8G8B8A8/B8G8R8A8) | flip=1 | **2** — silent format substitution on game resize — **proven live and correct** (arm 20: SRGB→format=28 typeless in sanitized call; arm 21 shows raw platform rejects SRGB on flip) |
 | F-5.4 (96d374c) | `ScopedFlipOmRestore`: every flip Present captures OM (up to 8 RTV+DSV+8 UAV, AddRefs) and **re-applies `OMSetRenderTargets*` after successful Present** (with internal census bypass) | flip=1, non-TEST | **Cleared suspect** (was score 3) — arms 13/14: replay capture + flip-ON upgrade vs true bitblt, identical `mainFrames=161`, identical `commitMainCamera` counts, 0 WARN/ERROR — OM restore does not disturb scene latching; visual consequence still game-only |
+| F-5.1 (96d374c) | New hook `observedSetFullscreenState` (slot 10): pre-notifies Ui/FG/FrameLimiter/LatencyManager/Census, forwards, logs, and on success with unchanged resizeGen sets `needsResizeAfterFullscreen` | flip/nativeFlip (flag gated) but pre-notify runs for ALL swapchains | **3** — new interception of the exact call that device-lost-proves fatal; note: EDPE pre-notifies BEFORE Cobra's SFS reaches DXGI — Open: churn failure identical without EDPE (arm 12), so pre-notify is not the poison source; residual game-side question untested |
 
 
 ## Residuals — survived evidence, nothing implicates them (score ≤2)

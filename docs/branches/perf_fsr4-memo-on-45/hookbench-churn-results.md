@@ -23,6 +23,14 @@ it as nativeFlip; recovery machinery active — matches the game's post-upgrade 
 | 22 | bitblt + flip-off + Cobra-shaped args | on | `0x887A0001` — bitblt+SRGB also rejected; bench's DISCARD/1 chain is a legacy shape the driver dislikes — arm 20/21 comparison, not a game conclusion |
 | 23 | bitblt + flip-off + SFS pair + `ResizeBuffers(0,UNKNOWN)` | on | resize fails `0x887A0001` **even on bitblt after SFS pair** — corrects arm 8a: the post-re-entry resize poison is flip-vs-bitblt-INDEPENDENT (platform); what differs is that EDPE only *forces* a resize on flip chains (needsResize gate), which is why workaround A survives |
 | 24 | **release** dxgi `2b475515` + edpe_debug.dll DEV=1 markers under churn | on | game-exact binary: 51 recovery fails, all 18 markers `menu=0 tripped=0` stable — arm 18 reproduced on the release pair (was dev build) |
+| 25/26 | **F-5.1 A/B**: rebuilt HEAD with `EDPE_SFS_PRE_NOTIFY=0` kill-switch (pre-notify skipped) vs default ON, 16 runs each + system-dxgi control ×8 | on/off | survival: OFF 2/16, ON 1/16, system-dxgi **1/8** — the `0x887A0022` re-entry refusal dominates in all arms and is EDPE-independent; kill-switch confirmed working (OFF run: 51 overlay-release lines from EDPE's own Present-path resize handling, not the SFS pre-notify); recovery still fails every surviving cycle in both arms — **F-5.1: no evidence of effect, closed as unimplied** |
+
+## F-5.1 conclusion (arms 25/26)
+
+The pre-forward notifications (Ui/FG/FrameLimiter/LatencyManager/Census) make no measurable
+difference to churn survival or recovery outcome; the platform's re-entry refusal (`0x887A0022`,
+foreground/occlusion-dependent, present with EDPE fully absent) is the run-to-run variable.
+Kill-switch `EDPE_SFS_PRE_NOTIFY=0` stays in the tree as a diagnostic (default unchanged = on).
 
 ## Determinism finding (arm 15) — corrects arm 2's "deterministic" claim
 
