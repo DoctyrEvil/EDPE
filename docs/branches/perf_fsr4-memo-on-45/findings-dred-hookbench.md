@@ -131,6 +131,17 @@ flip-on-era dll. Recovery: manual copy from `builds\GOOD-20261219-flipoff` (8/8 
 re-match, DEV=1, flip=0). Rule for future deploys: after any Deploy/Restore cycle, re-verify
 live hashes against the GOOD snapshot before trusting the folder.
 
+## F11 - flip-revert mechanism reproduced game-free (hookbench churn arms, 2026-12-19)
+
+Ten diff-catalog findings eliminated by evidence, the failure chain CONFIRMED offline:
+Cobra's borderless mode churn (SetFullscreenState FALSE/TRUE pair) leaves the swapchain in a
+state where ResizeBuffers fails 0x887A0001 at the PLATFORM level (reproduces with system dxgi,
+EDPE absent). EDPE's flip recovery always calls exactly that resize (needsResizeAfterFullscreen),
+always dies, and permanently abandons flip -> reconstruction starvation. Bitblt+churn stays clean
+because nothing forces a resize there (workaround A's real mechanism). Sanitize rewrites proven
+live and correct. Full evidence: flip-diff-catalog.md + hookbench-churn-results.md (arms 1-24),
+same folder. Bench flags committed on hookbench branch feat/hookbench-churn @ 45167c9.
+
 ## Plan drift (for owner revision; plan NOT edited here)
 
 1. Principle 4 originally claimed the host loads the debug dll on file existence independent of
