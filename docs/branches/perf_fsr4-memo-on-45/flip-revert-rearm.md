@@ -33,16 +33,25 @@ ship workaround A (`[Latency] D3D11FlipModel=0`) + upstream issue.
    resuming (pid 13232: streak 2.87M; pid 5264: 9 reverts/1 reconstructed; pid 8528 fix
    build: same). Pre-revert flight reconstruction works (pid 8528 ran ~200k healthy
    frames between menu starvation and exit).
-3. Boot FSR4 first-frame cost dropped 95-99 ms (pre-fix) → 10 ms on the same machine
-   after v0.10.0 merge + ini Backend=2 fix (was running BasicTaa at boot via driver
-   backendIds bug).
+3. (Voided) "Boot FSR4 first frame 95→10 ms" — wrong: pid 8528 booted FSR **3.1.2**
+   (ini Backend=2), per debug markers `provider=FSR 3.1.2` from frame 1. Boot #1
+   10.07 ms is an FSR3.1.2 frame, not comparable to pre-fix FSR4 boot frames.
+   V4 flip evidence unaffected (device-lost is backend-independent).
 4. FSR4 4.1.2 solid on Win10/RDNA3 via D3D12 bridge: self-test 6.5 ms median, stress-clean.
+
+## Backend enum spaces (corrected mapping — two distinct enums)
+
+INI config space (`ui.cpp:1603-1633`, `cfg.upscalerBackend`):
+0=Bypass, 1=DLSS, 2=AMD FSR 3.1.2, 3=TAA (modded), 4=BasicTaa, **5=AMD FSR 4.1.2**
+(`setFsr4Selected(true)` + runtime AmdFsr), 6=DittoSR, 7=XeSS.
+Runtime C++ enum (`UpscalerBackend`, `temporal_inputs.h`): None=0 Dlss=1 AmdFsr=2
+Taa=3 BasicTaa=4 DittoSr=5 IntelXess=6. Do not mix the two.
 
 ## Harness bugs found (fix pending in GPU_Performance_Analysis)
 
-1. `edpe-test.ps1` `$backendIds` maps FSR4→4 = BasicTaa (v0.10.0 enum
-   `temporal_inputs.h:13-21`: None=0 Dlss=1 AmdFsr=2 Taa=3 BasicTaa=4 DittoSr=5 Xess=6;
-   FSR4 = Backend=2 + provider auto). Correct to `FSR4=2` (or add explicit FSR4 key→2).
+1. `edpe-test.ps1:129` `$backendIds` maps FSR4→4 = BasicTaa in INI space. Correct
+   value is **5** (FSR 4.1.2). V4 deploy proved it: driver wrote Backend=4, boot ran
+   BasicTaa until ini corrected. Fix: `FSR4 = 5`.
 2. `apply_hook.py` anchors drifted again at v0.9.1 (`observedResizeBuffers` signature
    anchor absent — file predates Phase 17): driver cannot deploy pre-v0.10 sources via
    worktree path. v0.9.x deploys need the old builds archives or anchor update.
@@ -60,7 +69,8 @@ at crash time.
 - Driver `-Ref v0.9.1` deploy FAILED (apply_hook anchor drift, above).
 - Game left on last deployed binary `486fefc` (branch superset of v0.9.1; flip code
   identical to v0.10.0/v0.9.1-era behavior for the user's toggling — workaround A applies).
-- ini restored: Backend=5 (DittoSR, user pre-session choice) Mode=4 DEV=0.
+- ini restored: Backend=5 (**FSR 4.1.2**, INI space) Mode=4 DEV=0; later set
+  `[Latency] D3D11FlipModel=0` for the workaround-A live test (pending launch).
 - To run the actual v0.9.1 build: options — (a) fix apply_hook anchors for pre-Phase-17
   source; (b) manual copy from an older build archive predating Phase 17 (none of the
   retained archives is a clean v0.9.1 tag build; `89cff85`/`a4a8b59` are v0.10-era).
