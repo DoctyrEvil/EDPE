@@ -1,0 +1,110 @@
+# Findings — dred-hookbench (code read)
+
+**Ref:** `origin/feat/hookbench@96f9142` + `fork/tools/edpe-debug`, read via `git show`, not working tree.
+Binary string-probes name their exact files. All reads 2026-12-19.
+
+## F1 — Debug-module activation is two-stage; DEV=0 means the dll is never loaded
+
+`debug_hook.cpp` (fork/tools/edpe-debug): `EdpeDebugTick(bool devMode)` L216 and
+`EdpeDebugFrame` L224 begin with `if (!devMode) return;` (L217/L225); `tryLoad()` is reachable only
+from those gated entries (L218/L226). `tryLoad` L124 loads on file existence (exists-check L128,
+`LoadLibraryExW` L130) resolving the path beside the host dll (`hostDirectory`, L115-121).
+Implication: plan principle 4's original "DEV gates the calls, file-existence loads" framing was
+wrong in one direction — with DEV=0 there is no load cost at all; a "dll removed + DEV=0" arm is
+identical to "dll present + DEV=0". Card T4's two-arm design (DEV=1 vs DEV=0, dll present both)
+matches the corrected reading.
+
+## F2 — Deployed binary hosts the debug handshake; module diagnostics come from the module
+
+- Live game `dxgi.dll` == archive `builds\486fefc\dxgi.dll` byte-exact (sha256 `2b475515...`).
+  String-probe: contains utf-16 `edpe_debug.dll`, `EdpeDebugInit`, "EDPE debug: edpe_debug.dll
+  loaded (developer test build)"; does NOT contain `EdpeDebugTick`/`EDPE debug: frame()`.
+- Live `edpe_debug.dll` (sha12 `57d7c01f`) contains "EDPE debug: frame() ImGui context %p
+  (menuVisible=%d)" — source `fork/tools/edpe-debug:tools/edpe_debug/module/edpe_debug.cpp:665`.
+- Live `edpe.log` (pid 19564) line 61: "EDPE debug: edpe_debug.dll loaded (developer test build)"
+  + per-frame module markers => the module ran in-game with DEV=1 on the deployed binary.
+- `EdpeDebugTick/Frame` naming exists only in the `fix/debug-module-QA` lineage
+  (`d888974:src/ui.cpp:1706/3821`); `d888974` is NOT an ancestor of HEAD/`486fefc`/`db72d53`.
+  Earlier confusion ("log proves a binary we don't have") came from matching log lines against the
+  wrong lineage's symbol names.
+Implication: plan principle 4 rewritten accordingly; in-game DEV cost is real and measurable (U1);
+offline handshake under hookbench remains UNMEASURED until T2b.
+
+## F3 — `run.ps1` cannot produce a DEV=1 arm (measured staging constraints)
+
+`run.ps1`: staged `edpe.ini` always written with `[Overlay] DEV=0` (L348); dll staging copies only
+archive-staged dlls (`Copy-Item (Join-Path $src '*.dll')`, L311); no DEV or debug-dll parameter.
+Refuses to run while EliteDangerous64.exe is running (L207, measured behavior). Default phases
+`mixed,draw,map,sampler,rt` (L40); `-Preset day` default (L74-76).
+Implication: plan T4 must be manual per-config runs outside run.ps1 — reflected in plan/card.
+
+## F4 — hookbench target requires EDPE_BUILD_PROBES; tier split is runtime, not build-time
+
+`CMakeLists.txt` (origin/feat/hookbench): comment "Built only with -DEDPE_BUILD_PROBES=ON"; the
+`hookbench` executable is inside `if(EDPE_BUILD_PROBES)`. README L61 same. Tier-2 exports
+(`EDPE_*ForTest`) "are not on master yet" (README L64-68); run.ps1 probes and fails named when
+absent. `replay_parse_test` is "always built and registered" (CMakeLists comment) => ctest in the
+hookbench worktree registers >0 tests even with probes ON; also `proxy_smoke`/`proxy_shader_probe`
+exist (RUN_SERIAL). V1's ctest gate is therefore non-vacuous as written.
+Implication: card V1 gate stands; plan T1 configure line carries the flag.
+
+## F5 — Present-only harness: no exclusive-FS transition code
+
+`git show origin/feat/hookbench:tools/hookbench/hookbench.cpp`: 0 `SetFullscreenState` hits,
+5 `Present(` hits. Falsifiable: any SetFullscreenState hit in that blob refutes it.
+Implication: device-lost repro stays out of scope for any hookbench tier (plan principle 1/README
+Limits L299-304).
+
+## F6 — Deploy-script ini audit (V0 answered early, read-only)
+
+`fork/tools/edpe-debug:tools/edpe_debug/edpe-test.ps1` Deploy ini-patching lines:
+- L529-533: writes `[Overlay] DEV` and `EnableProfiler`.
+- L541: `[Upscaler] Backend=0`; L542-543: `Mode`/`Preset`; L546: `[FrameGeneration] Backend=0`;
+  L547: `Multiplier`.
+- No write to any `[Latency]` key anywhere in the script (grep `Latency|FlipModel`: 0 hits).
+**Verdict: NO regression risk to `D3D11FlipModel=0` from Deploy.** Caveat: `-NoDev` writes
+`DEV=0` (L532 path) — U1's restore-from-GOOD-snapshot step remains required for DEV, not for
+Latency.
+
+## F7 — Capture semantics at the pinned ref (card U1 precondition)
+
+`capture_section.inc` (fork/tools/edpe-debug): `startCapture` L204; refuses when
+`isFsr4Available()==0` (L212); saves state `getState` L231; `selectProvider(provider)` L248 with
+return value discarded at this ref (newer revisions add a `!= 1` refusal — different file);
+forces FG off for off-windows (L249); restore `setState(savedBackend, savedMode, savedFsr4)` L300.
+Manual-trigger capture works from Bypass boot (availability = static conditions OR probe-not-
+attempted, `upscaler_backend.cpp` isFsr4Available chain). Live proof this session: two manual
+captures ran FG-off on the deployed binary, `capture_end ... state restored`, no fault lines.
+
+## F8 — Census DEV-gated branch lines (re-verification for plan inventory)
+
+`git show HEAD:src/context_census.cpp` (branch `perf/fsr4-memo-on-45@f9321a5` lineage), re-grepped
+2026-12-19: `devMode && wantUpscale` upscale-evaluated fallback at L6119; `s_native_src_log ==
+~0ull` native-src logging throttle at L13127. Implication: plan inventory's census citations are
+verified against the base ref, matching the plan's evidence rule.
+
+## Plan drift (for owner revision; plan NOT edited here)
+
+1. Principle 4 originally claimed the host loads the debug dll on file existence independent of
+   DEV, and that a "dll-removed" arm measures load cost — refuted by F1 (load happens only behind
+   the DEV gate). FIXED in plan during review rounds 4-6; card matches corrected text.
+2. Principle 7 / inventory implied Deploy could reintroduce `[Latency]` keys ("can reintroduce") —
+   F6 shows Deploy writes no `[Latency]` key at all; risk is yes/no answered NO. Plan principle 7
+   wording ("can reintroduce") overstates; reconcile softens to "audited: does not".
+3. T1 originally omitted `-DEDPE_BUILD_PROBES=ON` in the configure line — F4 confirms it is
+   required; fixed during review (plan now spells the full configure line).
+4. V1 ctest gate was flagged vacuous-risk by card review r1 — F4 shows `replay_parse_test` is
+   always registered, so the gate is non-vacuous; card's two-branch wording kept anyway (cheap).
+
+## Open
+
+Measured answers:
+- Q5 (Deploy `[Latency]` rewrite): **No** — F6, exact lines recorded.
+- Spread floor (Q4): still unmeasured until T3 runs (per plan).
+
+Still open:
+- Q1/Q2: per-phase overhead + build delta (T2/T3).
+- Q3: DEV cost offline (Q3a: does the handshake even fire under hookbench — T2b) and in-game (U1).
+- Q6: `-NoDev` file delta beyond debug module/ini + DEV=0 (U1 pre-check; F6 shows the DEV write,
+  remaining file operations unverified).
+- Q7: whether "much better" survives quantification (U2 vs bad-era rows).
