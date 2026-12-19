@@ -256,12 +256,23 @@ HRESULT STDMETHODCALLTYPE observedSetFullscreenState(IDXGISwapChain* swap_chain,
     const auto origSetFs = reinterpret_cast<SetFullscreenStateFn>(tbl->original[kSetFullscreenState]);
     const uint64_t rzGenBefore = tbl->resizeGen;
 
-    UiOnResize(swap_chain);
-    edpe::FgRuntime::instance().onResize(swap_chain);
-    edpe::FrameLimiter::instance().invalidateDisplayRefresh();
-    edpe::LatencyManager::instance().onResizeOrFgTransition();
-    s_resetPacingQpc.store(true, std::memory_order_release);
-    ContextCensusOnResize(swap_chain);
+    // EDPE_SFS_PRE_NOTIFY=0 (diagnostic A/B, flip-diff-catalog F-5.1): skip the pre-forward
+    // subsystem notifications so Cobra's SetFullscreenState reaches DXGI with only the hook
+    // hop in front of it. Default on; env read is once per process (mode-transition path,
+    // not a frame-hot path).
+    static const bool sfsPreNotify = []() {
+        wchar_t buf[8]{};
+        const DWORD len = GetEnvironmentVariableW(L"EDPE_SFS_PRE_NOTIFY", buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+        return !(len == 1 && buf[0] == L'0');
+    }();
+    if (sfsPreNotify) {
+        UiOnResize(swap_chain);
+        edpe::FgRuntime::instance().onResize(swap_chain);
+        edpe::FrameLimiter::instance().invalidateDisplayRefresh();
+        edpe::LatencyManager::instance().onResizeOrFgTransition();
+        s_resetPacingQpc.store(true, std::memory_order_release);
+        ContextCensusOnResize(swap_chain);
+    }
 
     const HRESULT hr = origSetFs(swap_chain, fullscreen, target);
     wchar_t msg[160]{};
