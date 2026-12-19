@@ -567,7 +567,12 @@ bool createScene(Scene& s, HWND window, bool sceneMrt, bool bitblt, bool cobraDe
     // --cobra-desc 1: same DISCARD/1 plus GDI_COMPATIBLE - the full request shape EDPE's
     // creation rewrite strips/rewrites (flip-diff-catalog F-1.1); standalone, no --bitblt needed.
     desc.SwapEffect = (bitblt || cobraDesc) ? DXGI_SWAP_EFFECT_DISCARD : DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    if (cobraDesc) desc.Flags = DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE;
+    // NOTE: no GDI_COMPATIBLE here. Measured 2026-12-19: the AMD driver rejects DISCARD/1/GDI
+    // windowed with E_INVALIDARG (0x80070057) at the RAW platform - system dxgi, EDPE absent.
+    // Cobra's DISCARD/1 request survives only because EDPE rewrites the desc before creation
+    // (upgraded shape creates fine); a bench that asked for GDI could never even start the
+    // chain the upgrade is supposed to rewrite. The upgrade path still sees the DISCARD/1
+    // request shape, which is what the flip-min-repro ladder varies.
     if (cobraDesc) {
         // REQUESTED-desc evidence: what the game asked for. EDPE's creation rewrite mutates
         // the descriptor before CreateSwapChain runs (strips GDI, flips effect, buffers>=2),
