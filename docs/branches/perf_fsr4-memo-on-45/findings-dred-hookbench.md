@@ -109,6 +109,28 @@ Measured this session (all gates observable in banked artifacts):
 - **V1** full build exit 0; ctest 38/39 — `upscaler_dejitter` fails (FSR SDK quality check,
   StepEdge span at 128x128; pre-existing on this rig, unrelated to the hookbench tool).
 
+## F10 — U1 in-game DEV=0 capture: no measurable DEV cost (2026-12-19)
+
+`Deploy -Ref 486fefc -NoDev` file delta vs the GOOD snapshot was exactly: `edpe_debug.dll` +
+`edpe_debug.ini` removed, `DEV=1→0`; dxgi.dll stayed the pinned `2b475515...` binary, FFX +
+D3D12Core pins unchanged. User-launched session (pid 21300), harness Collect ran the self-tests:
+**10 passed, 0 failed**; FSR4 steady med **5.72–5.73 ms** vs banked DEV=1 arm **5.68 ms**
+(≈1%, within scene variance); settle-after-stress 5.66/6.23 med/p99; 0 WARN/ERROR/revert lines;
+skip streaks only in menu (end L1052), camera commits advancing after. Combined with T4
+(offline −0.008 ms, within spread): **DEV=1 + edpe_debug.dll costs nothing measurable
+offline or in-game.**
+
+Gap recorded honestly: no new PresentMon flip timeline for the DEV=0 session — the Capture
+button lives in the debug module (removed by design), so flip evidence for that session is
+log-side only (0 reverts, reconstruction alive). The U2 soak on the GOOD set carries the
+DEV=1 timeline coverage.
+
+**Restore hazard (measured):** `edpe-test.ps1 Restore` restores the `LATEST.txt` backup
+(`20261219-013000` = the bad-era `db72d53` binary + its ini) — it re-deployed the
+flip-on-era dll. Recovery: manual copy from `builds\GOOD-20261219-flipoff` (8/8 hashes
+re-match, DEV=1, flip=0). Rule for future deploys: after any Deploy/Restore cycle, re-verify
+live hashes against the GOOD snapshot before trusting the folder.
+
 ## Plan drift (for owner revision; plan NOT edited here)
 
 1. Principle 4 originally claimed the host loads the debug dll on file existence independent of
