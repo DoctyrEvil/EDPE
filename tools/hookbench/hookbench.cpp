@@ -138,6 +138,9 @@ struct Options {
     bool borderless = false;  // --borderless 1: borderless-maximized window (WS_POPUP over the monitor
                               // work area excluded -> full monitor), matching the game's window state.
     bool bitblt = false;      // --bitblt 1: create the swapchain as DXGI_SWAP_EFFECT_DISCARD BufferCount=1
+    bool cobraDesc = false;   // --cobra-desc 1: full Cobra request shape - DISCARD/1 + GDI_COMPATIBLE
+                              // (what EDPE's flip upgrade actually rewrites; --bitblt alone lacks GDI).
+                              // Standalone: does not require --bitblt.
                               // (Cobra's real request). With [Latency] D3D11FlipModel=0 EDPE leaves it a
                               // true bitblt chain: isolates "observer+SFS-hook on plain chain" from the
                               // flip upgrade (diff-catalog ARM 8).
@@ -236,6 +239,7 @@ bool parseArgs(int argc, wchar_t** argv, Options& o) {
         else if (a == L"--resize-churn") { if (!nextInt(L"--resize-churn", o.resizeChurnFrames)) return false; }
         else if (a == L"--borderless") { int v = 0; if (!nextInt(L"--borderless", v)) return false; o.borderless = v != 0; }
         else if (a == L"--bitblt") { int v = 0; if (!nextInt(L"--bitblt", v)) return false; o.bitblt = v != 0; }
+        else if (a == L"--cobra-desc") { int v = 0; if (!nextInt(L"--cobra-desc", v)) return false; o.cobraDesc = v != 0; }
         else if (a == L"--keep-exclusive") { int v = 0; if (!nextInt(L"--keep-exclusive", v)) return false; o.keepExclusive = v != 0; }
         else if (a == L"--cobra-resize") { int v = 0; if (!nextInt(L"--cobra-resize", v)) return false; o.cobraResize = v != 0; }
         else if (a == L"--version") o.showVersion = true;
@@ -532,7 +536,7 @@ bool failHr(const wchar_t* what, HRESULT hr) {
     return false;
 }
 
-bool createScene(Scene& s, HWND window, bool sceneMrt, bool bitblt) {
+bool createScene(Scene& s, HWND window, bool sceneMrt, bool bitblt, bool cobraDesc) {
     // Highest available feature level (the game's request). Pinning FL11_0 caps the device at
     // SM5.1: EDPE's FSR 3.1.2 backend then fails CreateComputeShader (0x8000000d) and
     // reconstruction never evaluates. Probing the real level makes the backend available, or
@@ -555,15 +559,39 @@ bool createScene(Scene& s, HWND window, bool sceneMrt, bool bitblt) {
     desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = bitblt ? 1 : 2;
+    desc.BufferCount = (bitblt || cobraDesc) ? 1 : 2;
     desc.OutputWindow = window;
     desc.Windowed = TRUE;
     // --bitblt 1: Cobra's real request shape (DISCARD, single buffer); EDPE either upgrades it
     // (D3D11FlipModel=1) or leaves the plain chain (D3D11FlipModel=0) for the ARM 8 isolation.
-    desc.SwapEffect = bitblt ? DXGI_SWAP_EFFECT_DISCARD : DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    // --cobra-desc 1: same DISCARD/1 plus GDI_COMPATIBLE - the full request shape EDPE's
+    // creation rewrite strips/rewrites (flip-diff-catalog F-1.1); standalone, no --bitblt needed.
+    desc.SwapEffect = (bitblt || cobraDesc) ? DXGI_SWAP_EFFECT_DISCARD : DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    if (cobraDesc) desc.Flags = DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE;
+    if (cobraDesc) {
+        // REQUESTED-desc evidence: what the game asked for. EDPE's creation rewrite mutates
+        // the descriptor before CreateSwapChain runs (strips GDI, flips effect, buffers>=2),
+        // so the post-create GetDesc below can never show the DISCARD/1/GDI shape - the
+        // requested desc is the proof the upgrade path actually saw a Cobra-shaped input.
+        std::fwprintf(stderr, L"[desc] requested: effect=%d buffers=%u flags=0x%x gdi=%d\n",
+                      static_cast<int>(desc.SwapEffect), desc.BufferCount, desc.Flags,
+                      (desc.Flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE) ? 1 : 0);
+        std::fflush(stderr);
+    }
     const HRESULT hr = factory->CreateSwapChain(s.device, &desc, &s.swap);
     factory->Release();
     if (FAILED(hr)) return failHr(L"CreateSwapChain", hr);
+    if (cobraDesc) {
+        // CREATED-desc evidence: the actual chain. Upgraded -> FLIP_DISCARD(4)/2+/tearing;
+        // not upgraded -> DISCARD(1)/1/gdi=1.
+        DXGI_SWAP_CHAIN_DESC cd{};
+        if (SUCCEEDED(s.swap->GetDesc(&cd))) {
+            std::fwprintf(stderr, L"[desc] created: effect=%d buffers=%u flags=0x%x gdi=%d\n",
+                          static_cast<int>(cd.SwapEffect), cd.BufferCount, cd.Flags,
+                          (cd.Flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE) ? 1 : 0);
+            std::fflush(stderr);
+        }
+    }
     ID3D11Texture2D* back = nullptr;
     const HRESULT gbHr = s.swap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back));
     if (FAILED(gbHr)) return failHr(L"GetBuffer", gbHr);
@@ -1366,7 +1394,7 @@ int wmain(int argc, wchar_t** argv) {
     s.viewmodelDraws = o.viewmodelDraws;
     s.instancedDraws = o.instancedDraws;
     s.sceneMrt = o.sceneMrt;
-    if (!createScene(s, window, o.sceneMrt, o.bitblt)) return 4;
+    if (!createScene(s, window, o.sceneMrt, o.bitblt, o.cobraDesc)) return 4;
 
     // Which dxgi.dll is loaded, and whether EDPE replaced the context's vtable entries.
     const HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
