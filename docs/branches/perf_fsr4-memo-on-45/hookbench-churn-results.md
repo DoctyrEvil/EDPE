@@ -23,6 +23,25 @@ it as nativeFlip; recovery machinery active — matches the game's post-upgrade 
 | 22 | bitblt + flip-off + Cobra-shaped args | on | `0x887A0001` — bitblt+SRGB also rejected; bench's DISCARD/1 chain is a legacy shape the driver dislikes — arm 20/21 comparison, not a game conclusion |
 | 23 | bitblt + flip-off + SFS pair + `ResizeBuffers(0,UNKNOWN)` | on | resize fails `0x887A0001` **even on bitblt after SFS pair** — corrects arm 8a: the post-re-entry resize poison is flip-vs-bitblt-INDEPENDENT (platform); what differs is that EDPE only *forces* a resize on flip chains (needsResize gate), which is why workaround A survives |
 | 24 | **release** dxgi `2b475515` + edpe_debug.dll DEV=1 markers under churn | on | game-exact binary: 51 recovery fails, all 18 markers `menu=0 tripped=0` stable — arm 18 reproduced on the release pair (was dev build) |
+
+## flip-min-repro ladder (arms B0/B1, 2026-12-19; plan flip-min-repro.md)
+
+Bench note: `--cobra-desc 1` = DISCARD/1 request WITHOUT GDI — the AMD driver refuses
+DISCARD/1+GDI windowed with `E_INVALIDARG` at the RAW platform (system dxgi, EDPE absent;
+measured pre-B0). Cobra's in-game request survives only because EDPE rewrites the desc
+before creation. Ladder arms: `--cobra-desc 1 [--borderless 1] --sfs-churn 30 -frames 300`, n=8.
+Rig regime note: `--borderless 1` churn is now 0/8 for every dll tested (refusal regime
+deepened since arms 15-26); no-borderless churn still gives ~1/8 survivors. Decisive
+metric = recovery-fail grep per pre-declared noise rule.
+
+| Rung | Build | dxgi.dll sha256[0:12] | Survival (noborder / borderless) | 0x887A0001 count | Notes |
+|---|---|---|---|---|---|
+| B0 | v0.9.1 `4d341f1` + build-fix `89cff85` (cherry-pick, inert) | 13107F72E645 | 1/8 / 0/8 | **0** (16 logs) | proxy active, no flip code; deaths all platform `0x887A0022` — matches frozen prediction exactly |
+| B1 | fe83017 + same build-fix | 0DAFBE713A2A | 1/8 / 0/8 | **0** (16 logs) | upgrade fires only with `D3D11FlipModel=1` ini (default at fe83017 is 0 — cd8d9b6 made it default-on later); smoke: requested DISCARD/1 -> created FLIP_DISCARD/2 tearing, `PRES-01 active (buffers=2, tearing=1)`; survivor ran 107 churn calls clean, zero post-SFS resize attempts — no recovery code exists |
+| B2 | b1 + `96d374c` manual apply (commit 9f539f8; pacing call sites omitted per findings F1 rule, mechanism kept whole) | 0638E8DA342F | 1/8 / 1/8 | survivor: **51** post-SFS `0x887A0001` (both regimes); deaths: 0 | **REPRODUCED on a v0.9.1-derived build.** Survivor signature identical to bad-era: `PRES-01 post-SetFullscreenState ResizeBuffers failed (hr=0x887A0001)` every cycle; 0 revert lines (windowed bench, exclusive branch not taken); 0 WARN/ERROR. B0/B1 clean vs B2 dirty with exactly one commit between B1 and B2 — minimal toxic pair confirmed |
+| B2x | b2 + suppress gate (commit 954b59d, `EDPE_SUPPRESS_AUTO_RESIZE`) | 02D4B8817E84 | env=1: 1/8; unset: 1/2 survivor | env=1: **0** fail ×8 (suppress log present every run); unset: survivor 51 fail = B2 profile exact | **Fix candidate validated.** env=1 survivor ran 107 churn calls clean (B1-like); unset spot runs reproduce B2 exactly (51 fail, no suppress log). Trigger statement is the switch: one assignment = whole failure |
+
+**Verdict (flip-min-repro V1, 2026-12-19): minimal toxic pair CONFIRMED.** From the last known-good tag v0.9.1, adding `fe83017` (flip upgrade) alone stays clean (B1: 0 recovery-fails, 16 logs); adding `96d374c` (SFS recovery) reproduces the bad-era signature deterministically on survivors (B2: 51x per survivor); gating its single needsResize trigger removes the failure entirely (B2x env=1: 0 fails x8) and ungating restores it (51 fails). All four frozen predictions held (predictions-flip-min-repro-FROZEN.md). Fix direction: never call ResizeBuffers after mode re-entry; re-armable stand-down until Cobra resizes.
 | 25/26 | **F-5.1 A/B**: rebuilt HEAD with `EDPE_SFS_PRE_NOTIFY=0` kill-switch (pre-notify skipped) vs default ON, 16 runs each + system-dxgi control ×8 | on/off | survival: OFF 2/16, ON 1/16, system-dxgi **1/8** — the `0x887A0022` re-entry refusal dominates in all arms and is EDPE-independent; kill-switch confirmed working (OFF run: 51 overlay-release lines from EDPE's own Present-path resize handling, not the SFS pre-notify); recovery still fails every surviving cycle in both arms — **F-5.1: no evidence of effect, closed as unimplied** |
 
 ## F-5.1 conclusion (arms 25/26)
