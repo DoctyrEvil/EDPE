@@ -96,7 +96,13 @@ core fix).
 
 - F-A (runtime guarantee, P2): HookTable gains `bool exclusiveSeen`. Set in
   `observedSetFullscreenState` success branch when `fullscreen != FALSE` (chain entered
-  exclusive at least once). Gates: door #1 check L735 and door #2 check L759 gain
+  exclusive at least once) — and, as a belt, in `resolvePresentFlags` (L616-627, already
+  calls `GetFullscreenState` every Present) on observed exclusive state with flag unset.
+  The belt closes the P2-completeness holes of SFS-success-only arming: chains created
+  already-exclusive (never see a successful hooked SFS), attach paths
+  (`d3d11_proxy.cpp:738`), and SFS calls that fail after the mode actually changed. The
+  stand-down set also clears `needsResizeAfterFullscreen = false` so no door armed between
+  or before events survives. Gates: door #1 check L735 and door #2 check L759 gain
   `&& !tbl->exclusiveSeen`; the trigger at L275 additionally skipped when
   `fullscreen != FALSE` (do not arm a resize into the exclusive transition). Honest
   mechanism note: this does **not** claim Present succeeds post-transition — measured on
@@ -108,16 +114,22 @@ core fix).
   so the trigger-skip also removes post-SFS auto-resize for **native-flip chains** —
   accepted: their recovery path hits the same poisoned resize (research doc E1, AMD flip
   insistence); flag in diff comment. Ejection path L231-241 becomes unreachable via the
-  two known callers (grep at base ref verified: `tryRecoverFlipSwapChainAfterFullscreen`
-  call sites are exactly L737 and L769); keep the code (defensive) — P1 grep gate covers
-  new code only.
+  two known callers **for stood-down chains** (windowed-only chains keep it reachable by
+  design; grep at base ref verified: `tryRecoverFlipSwapChainAfterFullscreen` call sites
+  are exactly L737 and L769); keep the code (defensive) — P1 gate is a **diff** gate on
+  added lines only (`git grep` is nonzero pre-fix: L233 ejection + L256 pass-through).
 - F-B (config pre-skip, advisory, P4): `buildFlipEnvForFactory` L396 gains
   `&& !eliteExclusivePreferred()` where `eliteExclusivePreferred()` =
   `Config::readEliteDisplaySettings().valid && fullScreen == 1`. Analogous (not identical)
   to the census consumer pattern L1436-1437: census passes `forceXmlRefresh` and checks
   `== 2`; F-B uses the default cached read (`forceRefresh=false`, L963) and checks `== 1`.
-  Skip reason logged once via existing `skipReason` plumbing
-  (`d3d11_flip_model.h:90-96`, `D3d11FlipUpgradeResult.skipReason` field).
+  Ordering caveat: creation-time env build precedes first-Present `cfg.load()`, so the xml
+  read here happens before ini load — harmless today, but the pre-skip log must print both
+  inputs (xml `fullScreen` + ini opt-in). Because the gate routes through `flipOptIn`, it
+  also silences the existing `D3D11FlipModel=0` skip line (keys on `flipOptIn`); the
+  call-site log printing both inputs keeps the two causes distinguishable. Skip reason
+  logged once via existing `skipReason` plumbing (`d3d11_flip_model.h:90-96`,
+  `D3d11FlipUpgradeResult.skipReason` field), decided at the single factory-hook call site.
 - F-C (diagnostics, P6): one-time log on first stand-down set: `EDPE: PRES-01 stand-down:
   exclusive fullscreen observed; auto-resize/recovery disabled for this swapchain (flicker
   guard)`; one-time log on config pre-skip.
@@ -135,30 +147,54 @@ ruling-out for the underlying platform refusal (upstream/driver issue content, n
   existing kit flow (`edpe-test.ps1` Verify/Restore + game-ab-kit.md steps: remove old
   deployed dll, stage new, hash-verify; GOOD snapshot restore + 8/8 hash check after).
   Log the staged dll sha before launch (guards the G-B2x-style mis-stage failure mode).
-  Gate: `post-SetFullscreenState ...
-  0x887A0001` + revert lines appear (repro survives into current era). If clean → stop,
-  re-plan (era already fixed; this plan would be moot). Establishes the fix gate on the
-  head we ship against.
+  Record ini `D3d11FlipModel=1` (required so the upgrade fires) and the
+  `DisplaySettings.xml <FullScreen>` value pre-launch (E1 requires 0 or 2; value 1 would
+  make the session test a different code path). Three-way gate: repro signature
+  (`post-SetFullscreenState` + `0x887A0001` and/or revert lines) present ⇒ proceed; clean
+  AND `SetFullscreenState(fullscreen=1` count ≥4 ⇒ era already fixed, stop + re-plan;
+  clean AND exclusive churn <4 ⇒ session invalid (never churned exclusively), redo, do
+  NOT stop. Establishes the fix gate on the head we ship against.
 - T1 — Implement F-A **on `e8702e4`** (ship target; card line numbers are this head):
-  HookTable flag + SFS-hook set/log + two gate clauses + trigger skip. Gate: compiles;
-  `git grep` shows no new `origSetFs(...FALSE...)` (P1).
-- T2 — Implement F-B + F-C logs. Gate: compiles; skip line appears in the T5 game session
-  when DisplaySettings.xml `FullScreen=1` — bench cannot show it (Q3 answered: reader
-  returns `{}` outside the Elite process, findings F4).
+  HookTable flag + SFS-hook set/log (also clears `needsResizeAfterFullscreen` on stand-down
+  so no armed door survives) + two gate clauses + trigger skip + **belt**: `resolvePresentFlags`
+  (L616-627, already calls `GetFullscreenState` per Present) sets the flag on observed
+  exclusive state — covers chains created already-exclusive, attach paths
+  (`d3d11_proxy.cpp:738`), and SFS-failed-but-mode-changed (SFS-success alone is narrower
+  than the P2 promise). Gate: compiles; P1 **diff** gate (`git diff -U0` added-lines only —
+  plain `git grep` is nonzero pre-fix: L233 ejection + L256 pass-through): zero added
+  `origSetFs(...FALSE...)` lines.
+- T2 — Implement F-B + F-C logs (decided forms: single call-site skip log printing xml
+  fullScreen + ini opt-in; helper qualification per census L1436 form). Gate: compiles;
+  **new ctest** proves the xml mapping (`<FullScreen>1` ⇒ pre-skip; 0/2/missing/invalid ⇒
+  no pre-skip) without a game session; skip line appears in the T5a game session when
+  DisplaySettings.xml `FullScreen=1` — bench cannot show it (Q3 answered: reader returns
+  `{}` outside the Elite process, findings F4).
 - T3 — Bench matrix on a fix build at `e8702e4` (`--cobra-desc 1 --sfs-churn 30`):
-  windowed churn arms ×8 (P3: no new failures vs pre-fix build at same head),
-  `--keep-exclusive 1` arms ×8 (P2: zero recovery logs, zero revert lines).
-  One bisect-lineage control arm (`bisect/flip-min-repro-b2` + ported fix, windowed churn
-  ×8) as regression control against the known-clean B2x profile — cheap, no game needed.
-  Gate: counts logged in results doc.
-- T4 — ctest + full build of affected targets. Gate: exit 0 (pre-existing
-  `upscaler_dejitter` failure on this rig excluded, noted).
-- T5 — Live game session (user-launched only): fix dll **at `e8702e4`** in exclusive-FS
-  daily config, manual churn (same pattern as T0, so the two sessions are comparable);
-  gate: zero `post-SetFullscreenState` lines, zero revert
-  lines (vs T0 repro at same head), no borderless bounce observed, `stand-down` log line
-  present exactly once per chain (P6 "logs once" = once per swapchain, first exclusive
-  entry), F-B skip line present (or stand-down fired if config unreadable).
+  pre-fix baseline windowed ×8 at same head first (no bench baseline exists at this head;
+  do not compare against the bisect-lineage B2x profile), then fix-build windowed churn
+  arms ×8 (P3: no new failures vs that baseline). `--keep-exclusive 1` arms ×8 are a
+  **no-regression smoke test only**: the bench regime never reaches real exclusive (banked:
+  arm 9 died at `SFS(TRUE)→0x887A0022`), so the SFS-success branch cannot arm
+  `exclusiveSeen` — pre-flight count successful `SetFullscreenState(fullscreen=1 ... hr=0)`
+  lines; if zero (expected), record the arm as regime-limited smoke (expect 0 recovery/
+  revert both sides, vacuous) and P2 proof moves to T5b. One bisect-lineage control arm
+  (`bisect/flip-min-repro-b2` + ported fix, windowed churn ×8) vs the known-clean B2x
+  profile — cheap, no game needed. Gate: counts logged in results doc.
+- T4 — ctest + full build of affected targets (incl. new mapping test). Gate: exit 0
+  (pre-existing `upscaler_dejitter` failure on this rig excluded, noted).
+- T5 — Live game sessions (user-launched only), fix dll **at `e8702e4`**, ini
+  `D3d11FlipModel=1` REQUIRED in both arms (with flip off, zero failures prove nothing),
+  manual churn same pattern as T0; record staged sha + ini state + xml fullScreen
+  pre-launch. The two logs are mutually exclusive by design:
+  - T5a (F-B arm): xml `FullScreen=1` ⇒ gate: F-B skip line present (both inputs printed);
+    stand-down line ABSENT by design (no flip chain exists to stand down); zero
+    `post-SetFullscreenState`, zero revert; no borderless bounce (user eyes).
+  - T5b (F-A arm): xml `FullScreen=0` or `2` ⇒ upgrade fires, game enters exclusive ⇒
+    gate: zero `post-SetFullscreenState`, zero revert (vs T0 repro at same head),
+    stand-down line exactly once per stood-down chain — count against `swapchain created
+    swapchain=%p` lines (one per HookTable lifetime; raw `%p` reuse can carry two flag
+    histories via fresh-table-per-install + observeSwapChain early-return); belt fires if
+    no successful hooked SFS observed; no borderless bounce (user eyes).
 - T6 — Docs: results row + issue-draft section citing fix diff + T3/T5 evidence. Gate:
   committed to branch folder.
 

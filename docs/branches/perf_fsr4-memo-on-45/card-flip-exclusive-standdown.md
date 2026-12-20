@@ -18,22 +18,25 @@ Rows are in strict execution order: E1 is a stop-gate before any implementation;
 compile units end in their local gate (compiles + grep); cross-session proof lives only on
 E5/E6/E7. Plan task refs in parentheses map to plan Tasks (T0–T6). Sub-steps (E1.x, E3.x,
 E5.x) decompose multi-boundary rows: each is one checkbox; the parent gate lives on the
-last sub-step; earlier sub-steps carry their local checkpoint.
+last sub-step; earlier sub-steps carry their local checkpoint. E2 is deliberately atomic
+(one compile-indivisible unit; the sketch decomposes it).
 
 | ✔ | # | File or Step | Line | What changes | Sev | Gate (proof done) |
 |---|---|---|---|---|---|---|
-| ☐ | E1.1 | Step (T0) | | Build repro dll: worktree at `origin/master@e8702e4` unmodified + imgui copy; `vcvars64 && cmake -S . -B build-nmake -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release && cmake --build build-nmake --target EDPE_DXGI` | M | exit 0; repro-build dll sha recorded in results doc |
-| ☐ | E1.2 | Step (T0) | | Stage via kit flow: remove old deployed dll from game dir, stage E1.1 dll, hash-verify staged set; log staged sha pre-launch (guards G-B2x-style mis-stage); ini flip=1 stays (poison config) | M | staged dll sha == E1.1 sha; hash-verify line in log |
-| ☐ | E1.3 | Step (T0) | | **USER LAUNCH** exclusive-FS session, manual churn ~8 alt-tab/menu re-entry cycles (proven gb2 pattern; scripted churn rejected by user decision); bank log after session | M | session log banked (e.g. `%TEMP%\opencode\e8702e4-repro.log`) |
-| ☐ | E1.4 | Step (T0) | | STOP-GATE: read banked log | M | `post-SetFullscreenState ... 0x887A0001` + revert lines present ⇒ repro survives at e8702e4, proceed E2; clean ⇒ STOP, re-plan (do not implement) |
-| ☐ | E2 | src/dxgi_observer.cpp (T1) | 40-54, 272-278, 735, 759-762 | F-A core unit: HookTable add `bool exclusiveSeen = false;` (after L50); SFS success branch set flag + one-time stand-down log incl. `swapchain=%p` when `fullscreen != FALSE`, and trigger L275 `needsResizeAfterFullscreen = true` additionally skipped when `fullscreen != FALSE`; diff comment: native-flip chains also lose post-SFS auto-resize (accepted, same poisoned resize); door #1 L735 gains `&& !tbl->exclusiveSeen`; door #2 L759-762 gains `&& !tbl->exclusiveSeen` (sole callers L737/L769 grep-verified; ejection L231-241 unreachable for stood-down chains). Stand-down log text (P6, once per swapchain; `%p` makes the count gate provable): `EDPE: PRES-01 stand-down: exclusive fullscreen observed (swapchain=%p); auto-resize/recovery disabled for this swapchain (flicker guard)`. Scope decision: flag set + log are UNCONDITIONAL on any successful exclusive entry (not gated on `flipUpgraded || nativeFlipModel`) — a native-flip-only or bitblt chain that enters exclusive is stood down too, and the log line records why (P6 coverage: no silent door closure) | M | compiles; P1 grep: diff adds zero `origSetFs(.*FALSE` hits; grep `exclusiveSeen` = decl + 3 gates/sets only |
-| ☐ | E3.1 | src/dxgi_observer.cpp (T2) | 393-406 | F-B flipOptIn gate: new static helper `eliteExclusivePreferred()` (file scope, anonymous namespace, ABOVE the function) = `Config::readEliteDisplaySettings().valid && fullScreen == 1` (default cached read; analogous-not-identical to census L1436-1437); `buildFlipEnvForFactory` L396 becomes `env.flipOptIn = cfg.latencyD3d11FlipModel && !eliteExclusivePreferred();` | M | compiles standalone (no log dependency) |
-| ☐ | E3.2 | src/dxgi_observer.cpp (T2) | 446/482 area | Pre-skip one-time log: existing skipReason plumbing (`d3d11_flip_model.h:90-96` field; creation-time sources `:121-124` DESC and `:182-184` DESC1 (windowed check L182, skipReason L184), both re-verified at e8702e4 — F-B sets flipOptIn=false upstream of both, so the new reason is its own check in BOTH tryBuild functions or logged at the single call site — pick one, note choice in diff): reason text `game display mode exclusive (DisplaySettings.xml)`; keep composed skip line under the existing 224-wchar skip buffer (`skipMsg[224]`, `logFlipUpgradeResult` L423) — widen buffer in this row's scope only if it would overflow | M | compiles; skip-line proof is E6 game session only (bench cannot: non-Elite process, findings F4/Q3) |
-| ☐ | E4 | Step (T4) | | Build + ctest at `e8702e4` fix build: `vcvars64 && cmake --build build-nmake --target EDPE_DXGI`; then full ctest (pre-existing `upscaler_dejitter` rig failure excluded, noted) | M | build exit 0; fix-build dll sha recorded (distinct from E1.1 repro sha); ctest exit 0 except noted |
-| ☐ | E5.1 | Step (T3) | | Bench windowed arms ×8 at `e8702e4` fix build: `--cobra-desc 1 --sfs-churn 30` | M | P3 parity vs pre-fix build same head: 0 new fails; counts in results doc |
-| ☐ | E5.2 | Step (T3) | | Bench keep-exclusive arms ×8: same flags + `--keep-exclusive 1` | M | P2: 0 recovery logs, 0 revert lines, stand-down log present once; counts in results doc |
-| ☐ | E5.3 | Step (T3) | | Control arm: bisect-b2 + ported fix, same `--cobra-desc 1 --sfs-churn 30` windowed ×8 | M | matches B2x-clean profile; counts in results doc (all three regimes recorded) |
-| ☐ | E6 | Step (T5) | | Live game session (USER-LAUNCH ONLY, iron rule; GOOD snapshot restore after): fix dll **at e8702e4** + ini flip=1, staged via kit flow (hash-verify; log staged sha pre-launch), exclusive-FS session with **manual churn** (~8 cycles, same pattern as E1, sessions comparable) | M | 0 `post-SetFullscreenState`, 0 revert (vs E1 repro same head), stand-down log ×1 per stood-down chain (distinct `%p`; expect 1 for Elite), F-B skip line present when DisplaySettings.xml FullScreen=1, no borderless bounce (user eyes) |
+| ☐ | E1.1 | Step (T0) | | Build repro dll: worktree at `origin/master@e8702e4` unmodified + imgui via the established external-junction pattern (game-ab-kit.md staging steps); `vcvars64 && cmake -S . -B build-nmake -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release && cmake --build build-nmake --target EDPE_DXGI` | M | exit 0; repro-build dll sha recorded in results doc |
+| ☐ | E1.2 | Step (T0) | | Stage via kit flow: remove old deployed dll from game dir, stage E1.1 dll, hash-verify staged set; log staged sha pre-launch (guards G-B2x-style mis-stage); ini `D3d11FlipModel=1` (poison config, required so the upgrade fires); **record `DisplaySettings.xml <FullScreen>` value pre-launch — E1 requires 0 or 2** (value 1 would let F-B-era logic skip the upgrade; unmodified `e8702e4` has no pre-skip, but record anyway for session validity) | M | staged dll sha == E1.1 sha; ini flip=1 confirmed; xml fullScreen recorded and ∈ {0,2} |
+| ☐ | E1.3 | Step (T0) | | **USER LAUNCH** exclusive-FS session, manual churn ~8 alt-tab/menu re-entry cycles (proven gb2 pattern; scripted churn rejected by user decision); bank log to `%TEMP%\opencode\e8702e4-repro.log` | M | session log banked; `SetFullscreenState(fullscreen=1` occurrences counted in that log |
+| ☐ | E1.4 | Step (T0) | | STOP-GATE (three-way): read banked log | M | repro signature (`post-SetFullscreenState` + `0x887A0001` and/or revert lines) present ⇒ proceed E2; clean AND `SetFullscreenState(fullscreen=1` count ≥4 ⇒ era fixed, STOP + re-plan; clean AND exclusive churn count <4 ⇒ session invalid, redo E1.3 (do NOT stop) |
+| ☐ | E2 | src/dxgi_observer.cpp (T1) | 40-54, 272-278, 616-627, 735, 759-762 | F-A core unit: HookTable add `bool exclusiveSeen = false;` (after L50); SFS success branch when `fullscreen != FALSE`: set flag, **clear `needsResizeAfterFullscreen = false`** (a door armed between/before events must not survive stand-down), one-time stand-down log incl. `swapchain=%p`; trigger L275 `needsResizeAfterFullscreen = true` additionally skipped when `fullscreen != FALSE`; diff comment: native-flip chains also lose post-SFS auto-resize (accepted, same poisoned resize); door #1 L735 gains `&& !tbl->exclusiveSeen`; door #2 L759-762 gains `&& !tbl->exclusiveSeen` (sole callers L737/L769 grep-verified; ejection L231-241 unreachable **for stood-down chains** — still reachable for windowed-only chains by design). **Belt (P2 completeness):** `resolvePresentFlags` L616-627 already calls `GetFullscreenState` every Present — on exclusive + flip chain with flag unset, set `exclusiveSeen` + same one-time log; covers chains created already-exclusive, attach paths (`d3d11_proxy.cpp:738`), and SFS-failed-but-mode-changed. Stand-down log text (P6, once per swapchain; `%p` makes the count gate provable): `EDPE: PRES-01 stand-down: exclusive fullscreen observed (swapchain=%p); auto-resize/recovery disabled for this swapchain (flicker guard)`. Scope decision: belt + SFS set are UNCONDITIONAL on exclusive state (not gated on `flipUpgraded \|\| nativeFlipModel` for the belt's log; door gates only fire on flip chains anyway) — no silent door closure (P6 coverage) | M | compiles; P1 diff gate: `git diff -U0 origin/master \| Select-String '^\+.*origSetFs\(.*FALSE'` = zero hits (plain `git grep` is nonzero pre-fix: L233 ejection + L256 pass-through); `git grep -c exclusiveSeen -- src/dxgi_observer.cpp` = 5 (decl + SFS set + belt set + 2 door clauses) |
+| ☐ | E3.1 | src/dxgi_observer.cpp + tests (T2) | 393-406 (+ new ctest) | F-B flipOptIn gate, **decided form**: `env.flipOptIn = cfg.latencyD3d11FlipModel && !eliteExclusivePreferred();` with new helper `eliteExclusivePreferred()` (file scope, anonymous namespace, ABOVE the function) = `Config::readEliteDisplaySettings().valid && fullScreen == 1` (default cached read; call form per census L1436 — match the qualification used there, verify at edit time); **new ctest** asserts the parsed mapping on fixture xml: `<FullScreen>1` ⇒ true; `0`/`2`/missing/invalid ⇒ false (F-B decision observable without a game session); **ordering note for E3.2 log**: `buildFlipEnvForFactory` runs at swapchain creation, BEFORE first-Present `cfg.load()` — the xml read here precedes ini load; harmless today, logged for diagnosability | M | compiles; ctest green (mapping proven on fixtures) |
+| ☐ | E3.2 | src/dxgi_observer.cpp (T2) | 446/482 area | Pre-skip one-time log, **decided: single call-site** in the factory-hook region (after tryBuild returns; `skipReason` field plumbing `d3d11_flip_model.h:90-96`; creation-time skip sites `:121-124` DESC / `:182-184` DESC1 unchanged); log prints BOTH inputs: xml `fullScreen=%d` and ini flip opt-in value (disambiguates config-pre-skip from `D3D11FlipModel=0` skip, which keys on flipOptIn and will now also cover the exclusive case); reason text `game display mode exclusive (DisplaySettings.xml)`; keep composed skip line under the existing 224-wchar buffer (`skipMsg[224]`, `logFlipUpgradeResult` L423) — widen buffer in this row's scope only if it would overflow | M | compiles; skip-line proof is E6 arm (a) game session only (bench cannot: non-Elite process, findings F4/Q3) |
+| ☐ | E4 | Step (T4) | | Build + ctest at `e8702e4` fix build: `vcvars64 && cmake --build build-nmake --target EDPE_DXGI`; then full ctest incl. the new E3.1 mapping test (pre-existing `upscaler_dejitter` rig failure excluded, noted) | M | build exit 0; fix-build dll sha recorded (distinct from E1.1 repro sha); ctest exit 0 except noted |
+| ☐ | E5.0 | Step (T3) | | Pre-fix bench baseline at `e8702e4` (no fix): windowed arms ×8, `--cobra-desc 1 --sfs-churn 30` | M | baseline fail/revert counts recorded in results doc (E5.1 compares against THIS, not the bisect B2x profile) |
+| ☐ | E5.1 | Step (T3) | | Bench windowed arms ×8 at `e8702e4` fix build: `--cobra-desc 1 --sfs-churn 30` | M | P3 parity vs E5.0 baseline same head: 0 new fails; counts in results doc |
+| ☐ | E5.2 | Step (T3) | | Bench keep-exclusive smoke, same flags + `--keep-exclusive 1` ×8. **Known regime limit (banked):** hookbench never reaches real exclusive — arm 9 died at `SFS(TRUE)→0x887A0022`; the SFS-success branch never runs, so `exclusiveSeen` cannot arm and stand-down logs cannot appear here. Pre-flight: count `SetFullscreenState(fullscreen=1 ... hr=0x00000000)` in banked bench log | M | pre-flight success count >0 ⇒ P2 evidence: 0 recovery logs, 0 revert lines, stand-down log present once; pre-flight count =0 ⇒ arm is NO-REGRESSION SMOKE ONLY (expect 0 recovery/revert both pre- and post-fix — vacuous by regime, not evidence), P2 proof moves to E6 arm (b) |
+| ☐ | E5.3 | Step (T3) | | Control arm: bisect-b2 + ported fix, same `--cobra-desc 1 --sfs-churn 30` windowed ×8 | M | matches B2x-clean profile; counts in results doc (all four regimes recorded) |
+| ☐ | E6a | Step (T5) | | Live session, arm (a) F-B path: **ini flip=1 required** (else zero fails prove nothing); xml `FullScreen=1`; staged via kit flow (hash-verify; log staged sha + ini state + xml fullScreen value pre-launch); USER-LAUNCH, manual churn ~8 cycles (same pattern as E1); bank log `%TEMP%\opencode\e8702e4-fix-fb.log`; GOOD snapshot restore after | M | F-B skip line present (with both inputs printed); stand-down line ABSENT by design (no flip chain exists to stand down); 0 `post-SetFullscreenState`, 0 revert; no borderless bounce (user eyes) |
+| ☐ | E6b | Step (T5) | | Live session, arm (b) F-A path: **ini flip=1 required**; xml `FullScreen=0` or `2` (upgrade fires, then game enters exclusive); staging + pre-launch record as E6a; USER-LAUNCH, manual churn ~8 cycles; bank log `%TEMP%\opencode\e8702e4-fix-fa.log`; GOOD snapshot restore after | M | 0 `post-SetFullscreenState`, 0 revert (vs E1 repro same head); stand-down log ×1 per stood-down chain — count against `swapchain created swapchain=%p` lines (one per HookTable lifetime; raw `%p` reuse can carry two flag histories via `hookObject` :375 + `observeSwapChain` early-return :897-908); belt fires if SFS-success never observed; no borderless bounce (user eyes) |
 | ☐ | E7 | Step (T6) | | Docs: results rows + issue-draft section (fix diff + citations from research doc) | S | committed to `docs/branches/perf_fsr4-memo-on-45/` |
 
 Engine sketch (E2 core, signatures valid at base ref):
@@ -48,6 +51,7 @@ if (SUCCEEDED(hr)) {
     if (fullscreen != FALSE) {
         if (!tbl->exclusiveSeen) {
             tbl->exclusiveSeen = true;
+            tbl->needsResizeAfterFullscreen = false;  // disarm any armed door (cold-review fix)
             wchar_t sdMsg[192]{};
             swprintf_s(sdMsg, L"EDPE: PRES-01 stand-down: exclusive fullscreen observed "
                        L"(swapchain=%p); auto-resize/recovery disabled for this swapchain "
@@ -66,28 +70,36 @@ if (SUCCEEDED(hr)) {
 // present tail L735: if (tbl->needsResizeAfterFullscreen && !tbl->exclusiveSeen && ...)
 // present tail L759: if (result == DXGI_ERROR_INVALID_CALL && !tbl->exclusiveSeen && ...)
 
+// resolvePresentFlags region L616-627 (belt; GetFullscreenState already called there):
+//   if exclusive-state observed && !(flags & DXGI_PRESENT_TEST) && !tbl->exclusiveSeen {
+//       tbl->exclusiveSeen = true;  // + same one-time stand-down log (shared helper ok)
+//   }
+
 // buildFlipEnvForFactory L396 (helper at file scope, anonymous namespace, ABOVE
-// buildFlipEnvForFactory — not nested inside it):
+// buildFlipEnvForFactory — not nested inside it; qualification per census L1436 form):
 static bool eliteExclusivePreferred() {
-    const auto disp = edpe::Config::readEliteDisplaySettings();  // cached; invalid outside
-                                                                 // Elite process AND on
-                                                                 // unreadable xml (disp.valid
-                                                                 // false -> helper false, Q3)
-    return disp.valid && disp.fullScreen == 1;                   // 1 = Exclusive Fullscreen
+    const auto disp = Config::readEliteDisplaySettings();  // cached; invalid outside Elite
+                                                           // process AND on unreadable xml
+                                                           // (disp.valid false -> false, Q3)
+    return disp.valid && disp.fullScreen == 1;             // 1 = Exclusive Fullscreen
 }
 env.flipOptIn = cfg.latencyD3d11FlipModel && !eliteExclusivePreferred();
+// NOTE (E3.2): this also routes through the flipOptIn-keyed skip log; the call-site log
+// must print xml fullScreen + ini opt-in so the two skip causes stay distinguishable.
 ```
 
 Reuse vs add-new: reuse HookTable pattern, existing SFS hook + log plumbing,
-`readEliteDisplaySettings()` cached reader, `skipReason` reporting. Add-new: one bool
-field, one static helper, three gate clauses, two one-time logs. No new hooks, no new
-files, no ini keys.
+`resolvePresentFlags` per-Present `GetFullscreenState`, `readEliteDisplaySettings()` cached
+reader, `skipReason` reporting. Add-new: one bool field, one static helper, three gate
+clauses, one belt, needsResize clear, two one-time logs, one ctest. No new hooks, no ini keys.
 
 Open (mirrors plan; measure in E5/E6): Q1 exclusive-flash-then-windowed chains behavior ·
-Q2 `presentTearingBlocked` entanglement (expect 0 log hits E6) · Q3 ANSWERED (findings F4):
-hookbench never reads the xml (non-Elite process) — F-B proof is E6 game session only ·
-Q4 `ScopedFlipOmRestore` left active (refcount-only, findings; measure cost E6).
+Q2 `presentTearingBlocked` entanglement (expect 0 `ALLOW_TEARING rejected` log hits E6a/E6b;
+nonzero ⇒ STOP, re-examine door #2 hr sequencing — door #2 keys on `DXGI_ERROR_INVALID_CALL`
+exactly, other hrs leave the retries unsequenced) · Q3 ANSWERED (findings F4): hookbench
+never reads the xml (non-Elite process) — F-B proof is E6a only · Q4 `ScopedFlipOmRestore`
+left active (refcount-only, findings; measure cost E6b).
 
-Gates/rules: no game launch by tooling (E1.3/E6 user-gated) · no push without explicit
-request · GOOD snapshot restore after E6 · P1 grep gate: `git grep -n 'origSetFs(.*FALSE'`
-diff adds zero new hits · fail-open: any uncertainty keeps today's behavior (P5).
+Gates/rules: no game launch by tooling (E1.3/E6a/E6b user-gated) · no push without explicit
+request · GOOD snapshot restore after each live session · P1 diff gate (added lines only,
+see E2) · fail-open: any uncertainty keeps today's behavior (P5).
