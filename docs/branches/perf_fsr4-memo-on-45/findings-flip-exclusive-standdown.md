@@ -36,6 +36,17 @@ card F3 gate (count == stood-down chains, expect 1) matches observed reality.
 ## Plan drift (for owner revision; plan NOT edited here)
 1. Card V2 originally omitted `--sfs-churn 30` on the windowed arm (plan P3 names churn on
    both regimes). Fixed in card during review nit pass; plan unaffected.
+2. Post-findings re-review (plan r2a1) found 4🔵 in the plan: E5 citation "E1–E6" → "E1–E5";
+   L268-270 SFS-log citation grounded (swprintf+EdpeLog between call and success branch);
+   "route B/weeks" → research §4 fix shape + author-attributed estimate; T2 gate rewritten
+   (skip line = game-session-only proof per Q3/F4). All adopted in plan; card re-verified
+   against base ref — no cascade. Note: r2a1 reviewer violated read-only and applied the
+   E1–E5 edit itself; change matches the nit, kept.
+3. Card restructured to a single execution-order table (E1–E7) at user request: old
+   F1a-F1d/F3 → E2, F2a/F2b → E3, V0→E1, V1/V3→E4, V2→E5, V4→E6, V5→E7. Row-id refs in
+   this doc's earlier sections (F1b, F3, V2, V4) refer to the pre-restructure card;
+   mapping per this item.
+
 No other drift: every plan citation re-verified at base ref this read.
 
 ## Open
