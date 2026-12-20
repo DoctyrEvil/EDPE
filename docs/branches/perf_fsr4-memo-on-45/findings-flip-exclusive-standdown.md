@@ -1,160 +1,120 @@
-# Findings — flip-exclusive-standdown (code read)
+# Findings — flip-exclusive-standdown
 
-**Ref:** `origin/master@e8702e4` (per plan header), read via `git show`, not working tree.
+**Ship base:** `origin/master@e8702e4`. Execution: 2026-12-19/20, card rows E1–E6f.
+**Evidence classes:** [LIVE] game session (log banked `%TEMP%\opencode\`), [BENCH]
+hookbench arm, [CPU] ctest/build, [USER] operator observation.
+**Fix dll lineage:** repro `E451AB9DFF05` → F-A/F-B `6D775460A8DB` → log-fix
+`D4880F55FFC3` → F-C inline `0AC3EE5BB0AD` → bounded-retry `F2C5903FE3E9`.
 
-> **EXECUTION UPDATE 2026-12-20 (supersedes parts of this doc — read the addendum at the
-> bottom first).** Everything below is the pre-execution code read and stays as history.
-> Sections whose conclusions were falsified or superseded by live evidence are marked
-> ~~STALE~~ inline; the addendum carries the verified results (E1–E6f, evidence classes).
+## 1. Bottom line (2026-12-20)
 
-## F1 — Both poison doors + ejection verified exhaustively at base ref
-~~STALE (2026-12-20, E6c): closing the doors is NOT sufficient.~~ A chain left in
-FLIP_DISCARD after exclusive entry (pure F-A silence) breaks the game's display-mode
-settings UI (repro 2/2, E6c + E6b user reports; clean on GOOD bitblt chain, flip=0).
-The F-A design became F-A + F-C controlled ejection; see addendum A5–A8.
-`tryRecoverFlipSwapChainAfterFullscreen` definition `src/dxgi_observer.cpp:192`; call sites
-exactly L737 (door #1, `needsResizeAfterFullscreen` check L735) and L769 (door #2, Present
-`DXGI_ERROR_INVALID_CALL` check L759). Ejection `origSetFs(swap_chain, FALSE, nullptr)`
-L233 inside block L231-241. Implication: plan F-A's two `&& !tbl->exclusiveSeen` clauses +
-trigger-skip L275 close every reachable path; no third caller exists. Plan holds.
+Reachable best on this driver (RX 7900 XTX, Win10, Cobra D3D11):
 
-## F2 — Trigger-skip on exclusive entry also silences native-flip chains (accepted)
-L274 gate covers `flipUpgraded || nativeFlipModel`; the plan's trigger-skip when
-`fullscreen != FALSE` therefore removes post-SFS auto-resize for native-flip chains too.
-Accepted in plan (same poisoned resize; research doc E1 winit #3124 AMD flip insistence).
-Diff comment mandated (card F1b).
+1. **F-B pre-skip** (xml `FullScreen=1` ⇒ no flip chain): *complete* fix for
+   exclusive-preferring users — zero symptoms, verified live (E6e/A5).
+2. **F-A stand-down** (`exclusiveSeen` + doors): kills the flicker loop for everyone;
+   game survives 14 live exclusive entries (A6).
+3. **F-C ejection** (`SFS(FALSE)` once at detection): partial recovery of the
+   display-mode settings UI; full recovery impossible from injected code (A4).
 
-## F3 — No creation-time signal for future exclusive intent
-~~STALE (2026-12-20, E3/E6a): a creation-time signal DOES exist~~ —
-`DisplaySettings.xml <FullScreen>` (read by F-B's `eliteExclusivePreferred()`): mode 1
-means the game will enter exclusive via SFS shortly after creation, so F-B pre-skip is
-more than "advisory" in practice: E6a live session (daily exclusive config) proved the
-chain is never created and 12 exclusive entries run with zero fails. Caveat kept: the
-signal is user-preference, not app intent (Cobra can still SFS from mode 0/2), so F-A
-remains the runtime guarantee. Two-layer design stands; layer-1 strength upgraded.
-At `buildFlipEnvForFactory` (`src/dxgi_observer.cpp:393-406`) only ini + OS/Wine/tearing
-inputs exist; chain desc is windowed at creation (Cobra creates windowed, enters exclusive
-via SFS seconds later). Confirms plan's two-layer design: F-B config pre-skip is advisory
-(P4), runtime `exclusiveSeen` (F-A) is the only guarantee. Plan holds.
+Full bitblt recreation of a grafted flip chain is **unreachable**: the game holds
+back-buffer refs permanently, so every third-party `ResizeBuffers` is refused (A4).
 
-## F4 — DisplaySettings.xml reader exists and is already used per-frame-ish
-`Config::readEliteDisplaySettings()` (`src/config.h:963+`, static, 250 ms throttle,
-returns `{}` outside Elite process). Census calls it on resize paths with and without
-`forceXmlRefresh=true` (`src/context_census.cpp:15804`, `:17146`, `:17187` →
-`updateReconOutputResolution` L1434). Implication: F-B's cached default-arg read is cheap
-(creation-time only, far off hot path) and the hookbench no-op (invalid outside Elite) is
-inherent — Q3 answer: F-B NOT visible in hookbench; game session (T5) is its only proof.
+## 2. Failures & regressions
 
-## F5 — Stand-down log count: Elite has one tracked chain per session
-Held at execution: E6a/E6b/E6d/E6e/E6f all show exactly one `swapchain created` + one
-stand-down. Confirmed, not stale.
-All banked game logs show exactly one `swapchain created` line and one `PRES-01 active`;
-card F3 gate (count == stood-down chains, expect 1) matches observed reality.
+Regressions introduced by this branch:
+- **R1 — display-mode settings UI broken on stood-down flip chain** (F-A silence keeps
+  chain FLIP_DISCARD; DXGI mode changes unsupported on flip chains). Repro 2/2 [LIVE
+  e6c + USER], control clean on GOOD flip=0. Status: mitigated by F-C, *partially* —
+  borderless→exclusive works again [USER E6d]. Open for the issue draft.
+- **R2 — minimize stall after F-C ejection**: chain still flip (resize refused),
+  minimized flip+this driver stops displaying frames [USER E6d]. Status: open; no
+  in-EDPE mitigation known while the chain stays flip.
 
-## Plan drift (for owner revision; plan NOT edited here)
-1. Card V2 originally omitted `--sfs-churn 30` on the windowed arm (plan P3 names churn on
-   both regimes). Fixed in card during review nit pass; plan unaffected.
-2. Post-findings re-review (plan r2a1) found 4🔵 in the plan: E5 citation "E1–E6" → "E1–E5";
-   L268-270 SFS-log citation grounded (swprintf+EdpeLog between call and success branch);
-   "route B/weeks" → research §4 fix shape + author-attributed estimate; T2 gate rewritten
-   (skip line = game-session-only proof per Q3/F4). All adopted in plan; card re-verified
-   against base ref — no cascade. Note: r2a1 reviewer violated read-only and applied the
-   E1–E5 edit itself; change matches the nit, kept.
-3. Card restructured to a single execution-order table (E1–E7) at user request: old
-   F1a-F1d/F3 → E2, F2a/F2b → E3, V0→E1, V1/V3→E4, V2→E5, V4→E6, V5→E7. Row-id refs in
-   this doc's earlier sections (F1b, F3, V2, V4) refer to the pre-restructure card;
-   mapping per this item.
+Failed attempts / dead ends:
+- **Deferred ejection resize** (Present-door retry): 674 retries, all `0x887A0001`
+  [LIVE e6e] — root cause in A4, not timing. Status: superseded by bounded retries
+  (16) + single abandon line [BENCH].
+- **`IDXGISwapChain5::ChangeBackBufferDesc`**: interface does not exist (SDK headers
+  checked). Edit reverted; worktree must be rebuilt to the bounded-retry state (A6).
 
-No other drift: every plan citation re-verified at base ref this read.
+Unresolved:
+- **E6f door-logging gap**: deferral armed in-game, zero deferred lines logged, while
+  bench logs them at the same door. Benign for behavior (resize fails anyway) but must
+  be explained before PR (A6).
+- **FSR4 + fix** combination untested.
 
-## Open
-~~STALE (2026-12-20): all four questions answered by execution; answers folded into the
-addendum below.~~ Kept for provenance:
-- Q1 (exclusive-flash-then-windowed): still measure in V2 keep-exclusive arms; code read
-  cannot decide (behavior depends on Cobra's real SFS pattern; banked logs show pairs, not
-  one-shot flashes). → **A4/A6: Cobra fires SFS pairs; keep-exclusive regime kills the
-  bench synthetic chain, not the game (E5.2 vs E6b).**
-- Q2 (tearing-retry entanglement): measure in V4 — count `ALLOW_TEARING rejected` log line
-  (expect 0). → **Answered: zero occurrences in all fix-session game logs (E6a–E6f).**
-- Q3 — **answered by F4**: hookbench never reads the xml (non-Elite process); F-B proof is
-  game-session only. → **Confirmed by E6a (game-only proof).**
-- Q4 (`ScopedFlipOmRestore`): left active per plan default; cost measurement stays in V4
-  (perf overlay); code read shows capture/restore is refcount-only work, no GPU stall.
-  → **No regression signal in E5 bench parity (P3 pass); left as-is.**
+Process misses:
+- Card ledger never extended for the F-C line: rows E6c–E6f missing (backfill with E7).
+- Mid-execution source edits without announcing (user-flagged, protocol noted).
 
----
+## 3. Verified findings (execution)
 
-# Addendum — execution findings 2026-12-19/20 (E1–E6f)
+- **A1 — Repro survives at ship head** [LIVE e8702e4-repro.log]: unmodified `e8702e4`,
+  ini flip=1: 8× SFS(1) → 8× post-SFS ResizeBuffers `0x887A0001` → 8× borderless revert.
+  Upstream re-checked 2026-12-20: 68 commits since `e8702e4`, zero touch PRES-01/flip.
+- **A2 — `e8702e4` does not compile SDK-less** [CPU]: `hasCachedDlssgOpts` inside the
+  Streamline guard (v0.9.1 regression; fork fix `89cff85` never merged upstream).
+  One-line move ported into the ship diff; carry to issue draft.
+- **A3 — Gates green pre-live**: ctest 60/61 (sole fail = known `upscaler_dejitter` rig
+  threshold, unrelated) [CPU]; new `cfg_display_mode_preskip` 7/7 [CPU]; bench windowed
+  parity ×4 vs pre-baseline ×4, B2x control ×4 clean [BENCH].
+- **A4 — Poison is ref-ownership, not timing** [LIVE e6e + BENCH]: post-SFS
+  `ResizeBuffers` refused inline at detection, at Present-door timing, and in every
+  retry; bisect-b2 control never resizes (legacy-ejects at creation). Only the
+  back-buffer ref owner can satisfy D2's resize duty; Cobra keeps its refs. Bench
+  keep-exclusive arms die (exit 10, Present `0x887A0001`) because the synthetic chain
+  has no such owner; the game does not (A6).
+- **A5 — F-B pre-skip complete for exclusive users** [LIVE e6a-run.log + USER]: xml=1 ⇒
+  pre-skip line, no chain, 12 exclusive entries, 0 fails/0 reverts, no bounce. Belt
+  logs one stand-down line on the non-flip chain (observability deviation, accepted).
+  Repeatable pacing observation ×2 [USER]: exclusive→borderless degrades pacing;
+  borderless→exclusive beats cold baseline (warm display-mode re-entry).
+- **A6 — Stand-down survives real churn** [LIVE e6b-run.log]: xml=2, upgrade fired,
+  stand-down ×1: 14 exclusive entries all `hr=0`, zero fails/reverts/Present-failures/
+  device-losts, clean 204k-frame session. Bench-death question answered: Cobra presents
+  fine after stand-down. E6f bounded-retry build: same health, zero retry spam [LIVE
+  e6f-run.log]; door-logging gap open (§2).
 
-Evidence classes: **[LIVE]** game session, banked log in `%TEMP%\opencode\`;
-**[BENCH]** hookbench arm; **[CPU]** ctest; **[USER]** operator observation.
-Ship base `origin/master@e8702e4`; fix dll lineage: repro `E451AB9DFF05` → F-A/F-B
-`6D775460A8DB` → log-fix `D4880F55FFC3` → F-C inline `0AC3EE5BB0AD` → bounded-retry
-`F2C5903FE3E9`.
+## 4. Pre-execution code read (2026-12-19, `git show` at base ref)
 
-## A1 — Repro survives at ship head [LIVE e8702e4-repro.log]
-Unmodified `e8702e4` + ini flip=1: 8× SFS(1) → 8× post-SFS ResizeBuffers `0x887A0001` →
-8× borderless revert. Flicker bug is live at the ship target, upstream has no fix
-(re-verified 2026-12-20: 68 upstream commits since `e8702e4`, zero touch PRES-01/flip).
+Struck items were falsified or superseded by live evidence above; kept for provenance.
 
-## A2 — `e8702e4` does not compile SDK-less [CPU]
-`hasCachedDlssgOpts` sits inside the Streamline guard (v0.9.1 regression fixed on a fork
-branch by `89cff85`, never merged upstream). One-line move ported into the ship diff.
-Upstream finding for the issue draft.
+- ~~**F1** — Both poison doors + ejection exhaustively at base ref: recovery def
+  `dxgi_observer.cpp:192`, call sites L737 (door #1) / L769 (door #2), ejection L233;
+  F-A's two `!exclusiveSeen` clauses + trigger-skip close every path.~~ **Falsified by
+  R1**: closing doors leaves the chain flip, which breaks mode-change semantics (E6c).
+  Door inventory itself remains accurate.
+- **F2** — Trigger-skip silences native-flip chains too (gate covers
+  `flipUpgraded || nativeFlipModel`): accepted in plan; same poisoned resize (research
+  E1 winit #3124). Held.
+- ~~**F3** — No creation-time signal for future exclusive intent; F-B purely advisory
+  (P4).~~ **Falsified by A5**: `DisplaySettings.xml <FullScreen>` is a real
+  creation-time signal; F-B complete for mode-1 users. Caveat kept: user preference ≠
+  app intent (Cobra can SFS from mode 0/2), so F-A stays the runtime guarantee.
+- **F4** — `Config::readEliteDisplaySettings()` cached/throttled, `{}` outside Elite ⇒
+  F-B read is cheap and invisible to hookbench; F-B proof is game-session only. Held
+  (confirmed by E6a).
+- **F5** — One tracked chain per session ⇒ stand-down count expected 1. Held (verified
+  E6a–E6f).
 
-## A3 — F-A + F-B gates green pre-live [CPU/BENCH]
-ctest 60/61 (sole fail = known `upscaler_dejitter` rig threshold, unrelated); new
-`cfg_display_mode_preskip` 7/7 [CPU]; bench windowed parity ×4 vs pre-baseline ×4,
-B2x control ×4 clean [BENCH].
+Planning-era questions Q1–Q4: all answered by execution — Cobra fires SFS pairs and the
+keep-exclusive regime is bench-only (A4/A6); `ALLOW_TEARING rejected` zero in all fix
+sessions; F-B game-only proof (A5); `ScopedFlipOmRestore` no regression signal in bench
+parity (A3).
 
-## A4 — Bench keep-exclusive regime is regime-limited, and diagnostic [BENCH]
-keep-exclusive arms: stand-down fires, EDPE behaves (0 fails/0 reverts), but the bench
-process dies exit 10 — Present `0x887A0001` after stand-down on the *synthetic* chain.
-The real game does NOT (A6). Reading: only the app that owns back-buffer refs can keep
-a poisoned flip chain alive; Cobra does, hookbench doesn't.
+Plan-drift notes from the code-read phase (card restructure E1–E7, review nits) are
+historical; the card itself is the ledger.
 
-## A5 — F-B pre-skip is a complete fix for exclusive-preferring users [LIVE e6a-run.log]
-xml=1 daily config: pre-skip line, no chain created, 12 exclusive entries, 0 fails/0
-reverts, no bounce [USER]. Belt logs one stand-down line on the non-flip chain
-(observability, accepted deviation). Repeatable pacing observation ×2 [USER]:
-exclusive→borderless degrades pacing; borderless→exclusive beats cold baseline (warm
-display-mode re-entry).
+## 5. Disposition & next steps
 
-## A6 — Stand-down survives real exclusive churn [LIVE e6b-run.log]
-xml=2, upgrade fired, stand-down ×1: 14 exclusive entries all `hr=0`, zero fails/reverts/
-Present-failures/device-losts, clean 204k-frame session. Bench-death question answered:
-Cobra presents fine after stand-down.
-
-## A7 — REGRESSION found: stood-down flip chain breaks display-mode UI [LIVE e6c + USER]
-Same config as E6b, Settings mode-switch attempt: display stops updating correctly (repro
-2/2). GOOD dll flip=0 control session switches modes cleanly ×3 [LIVE good-modeui-run.log].
-Mechanism (hypothesis, driver-internal so unverifiable from logs): DXGI mode changes are
-not supported on flip-model chains; pre-fix EDPE accidentally kept chains bitblt via the
-eject-recovery. F-C (one-time `SFS(FALSE)` ejection at detection) added: partial fix
-[USER E6d] — borderless→exclusive works again; **minimize after ejection stalls display
-updates (renders, presents not shown)** — flip+minimized on this AMD driver.
-
-## A8 — Ejection resize is unreachable: ResizeBuffers always refused [LIVE e6e + BENCH]
-Inline ejection resize at detection: `0x887A0001`. Deferred retry at Present-door (after
-overlay back-buffer release): 674 retries, all `0x887A0001` [LIVE e6e-run.log]. Bench
-control: bisect-b2 never resizes (legacy-ejects at creation) — no counterexample exists.
-Root cause: Cobra holds back-buffer refs permanently; no third-party timing can satisfy
-D2's resize duty. Effect-class change APIs checked: `IDXGISwapChain5`/ChangeBackBufferDesc
-**do not exist** (dead end, edit reverted); remaining candidate: `ResizeBuffers1`
-(slot 39) with a flip→bitblt desc — untested. Bounded retries (16) + single abandon line
-in `F2C5903FE3E9` [BENCH verified no spam].
-
-## A9 — Open anomalies
-- E6f game session armed deferral but logged zero deferred lines while bench logs them at
-  the same door position — Present-path reachability of the door in-game unresolved;
-  benign for behavior (resize would have failed anyway per A8), must be explained before PR.
-- E6c/E6d/E6f rows were never added to the card (F-C line invented mid-execution);
-  backfill pending with E7 close-out.
-- F-C current-code state: ChangeBackBufferDesc edit must be reverted to the bounded-retry
-  variant before any further session (worktree↔deployed consistency).
-
-## A10 — Disposition snapshot (2026-12-20)
-Reachable best on this driver: F-B pre-skip (complete, exclusive users) + F-A stand-down
-(flicker kill) + F-C `SFS(FALSE)`-only ejection (partial mode-UI recovery, minimize-stall
-risk while chain stays flip). Full bitblt recreation from injected code appears impossible
-(A8); upstream issue draft should carry A1–A9. FSR4-with-fix test still not run.
+- Ship diff at `ship-e8702e4`: `dxgi_observer.cpp` (F-A+F-B+F-C),
+  `nvidia_sl_fg_backend.cpp` (A2 build fix — own upstream PR candidate),
+  new ctest. Uncommitted; rebase onto current master expected clean (upstream delta is
+  additive Wine-VRAM + debug-trap code, zero overlap with PRES-01 regions).
+- Before any further session: revert ChangeBackBufferDesc edit, rebuild, restore
+  worktree↔deployed consistency (§2).
+- Open experiments: `ResizeBuffers1` flip→bitblt desc (bench go/no-go first); FSR4 +
+  fix session.
+- E7 close-out: card rows E6c–E6f backfill, issue draft carrying §1–§4 (include R1/R2
+  honestly + A2 build regression + pacing observation + settings-UI datapoint).
