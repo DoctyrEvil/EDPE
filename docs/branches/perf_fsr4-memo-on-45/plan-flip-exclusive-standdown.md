@@ -130,7 +130,12 @@ ruling-out for the underlying platform refusal (upstream/driver issue content, n
 ## Tasks
 
 - T0 — Repro check on the ship head: build `origin/master@e8702e4` (no fix), live session
-  (user-launched), exclusive-FS churn script. Gate: `post-SetFullscreenState ...
+  (user-launched), exclusive-FS **manual churn** (~8 alt-tab/menu re-entry cycles, the
+  proven gb2-run pattern; no scripted churn — user decision 2026-12-19). Staging via the
+  existing kit flow (`edpe-test.ps1` Verify/Restore + game-ab-kit.md steps: remove old
+  deployed dll, stage new, hash-verify; GOOD snapshot restore + 8/8 hash check after).
+  Log the staged dll sha before launch (guards the G-B2x-style mis-stage failure mode).
+  Gate: `post-SetFullscreenState ...
   0x887A0001` + revert lines appear (repro survives into current era). If clean → stop,
   re-plan (era already fixed; this plan would be moot). Establishes the fix gate on the
   head we ship against.
@@ -149,7 +154,8 @@ ruling-out for the underlying platform refusal (upstream/driver issue content, n
 - T4 — ctest + full build of affected targets. Gate: exit 0 (pre-existing
   `upscaler_dejitter` failure on this rig excluded, noted).
 - T5 — Live game session (user-launched only): fix dll **at `e8702e4`** in exclusive-FS
-  daily config, churn script; gate: zero `post-SetFullscreenState` lines, zero revert
+  daily config, manual churn (same pattern as T0, so the two sessions are comparable);
+  gate: zero `post-SetFullscreenState` lines, zero revert
   lines (vs T0 repro at same head), no borderless bounce observed, `stand-down` log line
   present exactly once per chain (P6 "logs once" = once per swapchain, first exclusive
   entry), F-B skip line present (or stand-down fired if config unreadable).
