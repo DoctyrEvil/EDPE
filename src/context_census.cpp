@@ -921,6 +921,22 @@ static unsigned s_heal_count_session = 0;            // session cap: persistent 
 static constexpr unsigned kHealNoEvalThreshold = 300;    // F4e: V4 attempt 1 fired at 30 during the NORMAL menu->scene
                                                           // no-observe window; 300 must exceed it (OPEN: measure in V4 retry)
 static constexpr unsigned kHealSessionCap = 3;
+// F5 (self-test settle sequence): the developer self-test cures frame instability in EVERY mode by
+// tearing the upscaler stack down to Bypass and rebuilding it while the game sits settled (its
+// report shows flat frame times across all providers). Normal EDPE never does that - the cold-start
+// backend/engine initialization happens inside the first evaluate, during scene-entry churn. This
+// state machine replays the self-test step sequence (1) at boot after a settle delay and
+// (2) whenever the F3b anomaly detector fires. Present-thread only; runs outside g_scene_ctx_mutex
+// (same lock discipline as the existing heal call site).
+enum class SettlePhase : unsigned { Wait, Bypass, Reapply, Warm };
+static SettlePhase s_settle_phase = SettlePhase::Wait;
+static unsigned s_settle_counter = 0;
+static bool s_settle_savedFsr4 = false;           // captured at boot (before any step mutates selection)
+static bool s_settle_bootDone = false;            // boot sequence ran once this process
+static edpe::UpscalerBackend s_settle_savedBackend = edpe::UpscalerBackend::None;
+static edpe::UpscaleMode s_settle_savedMode = edpe::UpscaleMode::Native;
+static constexpr unsigned kSettleDelayPresents = 300;  // OPEN: measure in V5 (self-test StartDelay=300)
+static constexpr unsigned kSettleWarmPresents = 120;   // self-test WarmFrames=120
 static edpe::ProjectionJitter s_last_rendered_jitter{};
 static float s_prev_eval_jitter_x = 0.0f;
 static float s_prev_eval_jitter_y = 0.0f;
@@ -17474,6 +17490,9 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                 s_last_recon_eval_count = upscaler.evalCount();
                 s_no_eval_streak = 0;
             }
+            // F5 boot capture: read the FSR4 selection BEFORE any settle step mutates it.
+            if (!s_settle_savedFsr4 && upscaler.isFsr4Selected())
+                s_settle_savedFsr4 = true;
             s_recon_active_prev = recon_active_now;
             if (recon_active_now && !s_first_parse_ever_done.load(std::memory_order_relaxed)) {
                 const unsigned evalNow = upscaler.evalCount();
@@ -17490,12 +17509,11 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                         s_heal_done.store(false, std::memory_order_relaxed);
                         s_last_recon_eval_count = upscaler.evalCount();  // re-snapshot at clear (double-fire guard)
                     }
-                } else if (s_no_eval_streak >= kHealNoEvalThreshold &&
-                    s_last_reconstructed_frame == ~0ull) {
-                    // F4e: never-reconstructed evidence. V4 attempt 1 showed evalCount-flat
-                    // alone is too weak: a session that HAS reconstructed once and then
-                    // persistently starves is F2 standdown's class, not a late-latch heal
-                    // target - destroying the working-then-starved backend only churns providers.
+                } else if (s_no_eval_streak >= kHealNoEvalThreshold) {
+                    // F5 relax of F4e: drop the never-reconstructed gate. V4 attempt 2 + the
+                    // self-test reports show a session that HAS reconstructed once and then
+                    // persistently starves is exactly the class the self-test cures, so the
+                    // detector must fire for it too. Threshold 300 + session cap 3 retained.
                     if (s_heal_count_session >= kHealSessionCap) {
                         static bool s_cap_logged = false;
                         if (!s_cap_logged) {
@@ -17537,10 +17555,79 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                             s_heal_done.store(false, std::memory_order_relaxed);  // fault: allow the next anomaly window to try
                         }
                         s_last_recon_eval_count = upscaler.evalCount();  // re-snapshot at heal (round-trip zeroes it)
+                        // F5: the anomaly detector re-asserts the full self-test settle sequence
+                        // (destroy -> rebuild at settled state), not just the FSR4-engine heal.
+                        if (healed && s_settle_phase == SettlePhase::Wait) {
+                            s_settle_savedBackend = upscaler.getBackend();
+                            s_settle_savedMode = upscaler.getMode();
+                            s_settle_phase = SettlePhase::Bypass;
+                            s_settle_counter = 0;
+                        }
                     }
                 }
             } else {
                 s_no_eval_streak = 0;
+            }
+        }
+        // F5: self-test settle sequence state machine. Boot: bypass for kSettleDelayPresents,
+        // then rebuild the saved backend/mode at settled state (the self-test's phase 1->2 cycle),
+        // then warm kSettleWarmPresents presents. Detector: enters at Bypass directly.
+        // Runs before the starvation-guard cadence reset below so counters advance every present.
+        {
+            auto& upscaler = edpe::UpscalerManager::instance();
+            // FG guard: switching backends while a frame-generation provider is live crashed the
+            // game once (AMD provider AV, self-test note) - defer every step until FG is idle.
+            const bool fg_busy = edpe::FgRuntime::instance().isMotionNeeded();
+            ++s_settle_counter;
+            switch (s_settle_phase) {
+            case SettlePhase::Wait:
+                if (!s_settle_bootDone && s_settle_counter >= kSettleDelayPresents && !fg_busy) {
+                    s_settle_savedBackend = upscaler.getBackend();
+                    s_settle_savedMode = upscaler.getMode();
+                    wchar_t msg[192];
+                    swprintf_s(msg, L"EDPE: settle sequence start (boot): backend=%d mode=%d fsr4=%d",
+                               (int)s_settle_savedBackend, (int)s_settle_savedMode,
+                               s_settle_savedFsr4 ? 1 : 0);
+                    EdpeLog(msg);
+                    s_settle_phase = SettlePhase::Bypass;
+                    s_settle_counter = 0;
+                }
+                break;
+            case SettlePhase::Bypass:
+                if (fg_busy) break;
+                if (s_settle_savedBackend != edpe::UpscalerBackend::None) {
+                    upscaler.setBackend(edpe::UpscalerBackend::None);  // releases backend + zeroes evalCount
+                    EdpeLog(L"EDPE: settle sequence step 1: bypass");
+                }
+                s_settle_phase = SettlePhase::Reapply;
+                s_settle_counter = 0;
+                break;
+            case SettlePhase::Reapply:
+                if (fg_busy) break;
+                if (s_settle_savedBackend != edpe::UpscalerBackend::None) {
+                    upscaler.setBackend(s_settle_savedBackend);  // fresh backend initialize()
+                    if (s_settle_savedBackend == edpe::UpscalerBackend::AmdFsr)
+                        upscaler.setFsr4Selected(s_settle_savedFsr4);  // re-pick provider (FSR4: clears init gate)
+                    upscaler.setMode(s_settle_savedMode);
+                    wchar_t msg[192];
+                    swprintf_s(msg, L"EDPE: settle sequence step 2: re-applied backend=%d mode=%d fsr4=%d",
+                               (int)s_settle_savedBackend, (int)s_settle_savedMode,
+                               s_settle_savedFsr4 ? 1 : 0);
+                    EdpeLog(msg);
+                }
+                s_settle_phase = SettlePhase::Warm;
+                s_settle_counter = 0;
+                break;
+            case SettlePhase::Warm:
+                if (s_settle_counter >= kSettleWarmPresents) {
+                    EdpeLog(L"EDPE: settle sequence complete");
+                    s_settle_bootDone = true;  // boot is done whether it ran from Wait or a detector entered Bypass
+                    s_settle_phase = SettlePhase::Wait;
+                    s_settle_counter = 0;
+                }
+                break;
+            default:
+                break;
             }
         }
         s_probe_seen_this_frame = false;
