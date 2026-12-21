@@ -2132,7 +2132,23 @@ inline void* popMappedBuffer(ID3D11Resource* resource, UINT* outByteWidth = null
     return nullptr;
 }
 
+// Paired scene-CB map token (F1): resource-keyed, consume-once, freshness-bounded. Replaces the
+// unpaired scene_mapped_data pointer: a Map on one thread and its Unmap on another no longer
+// lose the token, and a decoy resource's Map can never poison the scene target's Unmap.
+// Decl must sit above clearTrackedMappedBuffers (F1b clears the slot as its first statement).
+struct SceneTokenSlot {
+    std::atomic<ID3D11Resource*> resource{nullptr};
+    std::atomic<void*> ptr{nullptr};
+    std::atomic<unsigned> byteWidth{0};
+    std::atomic<unsigned long long> mapFrame{0};  // last_present_frame at Map
+    std::atomic<bool> valid{false};               // consume exchanges false; clears store false
+};
+SceneTokenSlot g_scene_token_slot;
+std::atomic<unsigned> scene_token_stale{0};       // freshness-discards (stalled worker), by design
+
 inline void clearTrackedMappedBuffers() {
+    g_scene_token_slot.valid.store(false, std::memory_order_release);  // F1b: statement #1,
+    // before the epoch bump and before the count==0 early-return - else slot leaks across resets.
     s_mapped_cache_epoch.fetch_add(1, std::memory_order_release);
     if (s_tracked_mapped_count.load(std::memory_order_acquire) == 0) return;
     std::lock_guard lock(s_tracked_mapped_buffers_mutex);
@@ -2176,7 +2192,8 @@ std::atomic<unsigned> scene_maps{0};
 std::atomic<unsigned> scene_unmaps{0};
 std::atomic<unsigned> scene_maps_after_draw{0};
 std::atomic<unsigned> scene_maps_before_bind{0};
-std::atomic<void*> scene_mapped_data{nullptr};
+// F1a: scene_mapped_data removed - paired slot g_scene_token_slot (declared above
+// clearTrackedMappedBuffers) carries {resource, ptr, byteWidth, mapFrame, valid}.
 std::atomic<unsigned> scene_hashed_writes{0};
 std::atomic<unsigned> scene_camera_changes{0};
 std::atomic<unsigned> scene_projection_changes{0};
@@ -9437,7 +9454,15 @@ HRESULT STDMETHODCALLTYPE observedMap(ID3D11DeviceContext* context, ID3D11Resour
         }
         trackMappedBuffer(resource, effectivePtr, scene_cb_bytes);
         scene_maps.fetch_add(1, std::memory_order_relaxed);
-        scene_mapped_data.store(effectivePtr, std::memory_order_release);
+        // F1a store: paired token. is_scene_cb here is the LOCAL flag after verification
+        // (the L9324-L9340 block can clear scene_map_target + set is_scene_cb=false before
+        // this point; maps of non-target resources never reach this branch). Payload relaxed,
+        // valid release-stored LAST - no Unmap sees valid=true with a stale ptr.
+        g_scene_token_slot.resource.store(resource, std::memory_order_relaxed);
+        g_scene_token_slot.ptr.store(effectivePtr, std::memory_order_relaxed);
+        g_scene_token_slot.byteWidth.store(scene_cb_bytes, std::memory_order_relaxed);
+        g_scene_token_slot.mapFrame.store(mapFrame, std::memory_order_relaxed);
+        g_scene_token_slot.valid.store(true, std::memory_order_release);
         if (draw_indexed_calls.load(std::memory_order_relaxed) ||
             draw_calls.load(std::memory_order_relaxed) ||
             draw_indexed_instanced_calls.load(std::memory_order_relaxed) ||
@@ -9527,8 +9552,20 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
         UINT mapped_byte_width = 0;
         void* mapped_ptr = popMappedBuffer(resource, &mapped_byte_width);
         if (!mapped_ptr && resource == target) {
-            mapped_ptr = scene_mapped_data.exchange(nullptr, std::memory_order_acq_rel);
-            mapped_byte_width = s_scene_cb_bytes.load(std::memory_order_relaxed);
+            // F1a/F1c consume: ONLY on popMappedBuffer miss (pop-hit and slot never both
+            // consume). Acquire-exchange valid=false = consume-once. Width from the SLOT,
+            // not global s_scene_cb_bytes (decoy churn corrupts that). Freshness: age 0/1
+            // presents pass; >= 2 = stalled worker, discard fail-open (scene_token_stale++
+            // only - noMapped keeps its precise "no token at all" meaning below).
+            if (g_scene_token_slot.valid.exchange(false, std::memory_order_acquire)) {
+                const unsigned long long slotFrame = g_scene_token_slot.mapFrame.load(std::memory_order_relaxed);
+                if (cur_frame <= slotFrame + 1ull) {
+                    mapped_ptr = g_scene_token_slot.ptr.load(std::memory_order_relaxed);
+                    mapped_byte_width = g_scene_token_slot.byteWidth.load(std::memory_order_relaxed);
+                } else {
+                    scene_token_stale.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
         }
         if (!mapped_ptr) {
             if (resource == target) {
@@ -11203,7 +11240,7 @@ void endDrawProbe() {
 #ifdef _DEBUG
     if (map_target) g_scene_map_ref_count.fetch_sub(1, std::memory_order_relaxed);
 #endif
-    scene_mapped_data.store(nullptr, std::memory_order_release);
+    g_scene_token_slot.valid.store(false, std::memory_order_release);  // F1e: probe end (was scene_mapped_data=null)
     const bool map_restored = map_hook_active.load(std::memory_order_acquire);
     const bool unmap_restored = unmap_hook_active.load(std::memory_order_acquire);
     swprintf_s(message, L"EDPE: scene buffer maps=%u afterDraw=%u unmaps=%u restored=%u%u bind=%u beforeBind=%u target=%p firstVS=%p",
@@ -11254,7 +11291,7 @@ void beginDrawProbe() {
     scene_unmaps.store(0, std::memory_order_relaxed);
     scene_maps_after_draw.store(0, std::memory_order_relaxed);
     scene_maps_before_bind.store(0, std::memory_order_relaxed);
-    scene_mapped_data.store(nullptr, std::memory_order_relaxed);
+    g_scene_token_slot.valid.store(false, std::memory_order_release);  // F1e: probe begin (was relaxed store; release upgrade intentional)
     scene_hashed_writes.store(0, std::memory_order_relaxed);
     scene_camera_changes.store(0, std::memory_order_relaxed);
     scene_projection_changes.store(0, std::memory_order_relaxed);
@@ -17523,6 +17560,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             if (cur_camera_seen == s_watchdog_last_camera_seen) {
                 if (scene_map_target.load(std::memory_order_relaxed) != nullptr) {
                     if (++s_watchdog_no_camera_frames >= 120) {
+                        g_scene_token_slot.valid.store(false, std::memory_order_release);  // F1e: stale-target + live-slot is the A2 decoy window
                         scene_map_target_valid.store(false, std::memory_order_release);  // clear flag before exchange
                         auto* old = scene_map_target.exchange(nullptr, std::memory_order_acq_rel);
                         if (old) old->Release();  // release census ref at watchdog clear (C2)
@@ -18522,7 +18560,7 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
                "census scene_map_target ref count must be zero at full reset");
 #endif
     }
-    scene_mapped_data.store(nullptr, std::memory_order_release);
+    g_scene_token_slot.valid.store(false, std::memory_order_release);  // F1a: full reset (clearTrackedMappedBuffers below also clears - belt kept from old code)
     s_hud_probe_armed_once.store(false, std::memory_order_release);
     clearTrackedMappedBuffers();
     if (auto* prevCtx = observed_context.exchange(nullptr, std::memory_order_acq_rel)) {
