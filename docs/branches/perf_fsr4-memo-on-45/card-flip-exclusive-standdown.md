@@ -39,6 +39,31 @@ last sub-step; earlier sub-steps carry their local checkpoint. E2 is deliberatel
 | ✔ | E6b | Step (T5) | | Live session, arm (b) F-A path: **ini flip=1 required**; xml `FullScreen=0` or `2` (upgrade fires, then game enters exclusive); staging + pre-launch record as E6a; USER-LAUNCH, manual churn ~8 cycles; bank log `%TEMP%\opencode\e6b-run.log`; GOOD snapshot restore after | M | DONE 2026-12-20 (e6b-run.log, header e8702e4-dirty 01:09, staged D4880F55FFC3, xml=2): Flip Model ACTIVE (upgrade fired) → stand-down ×1 vs 1 swapchain-created ✔; SFS(1)=14 all hr=0, SFS(0)=29; 0 post-SFS fails, 0 reverts; ZERO Present failures/device-losts in log — game survived stand-down across 14 exclusive entries (bench-death question ANSWERED: Cobra presents fine, unlike the bench synthetic chain). User note banked: settings-menu display did not update while switching to fullscreen (display-mode UI change is Cobra/driver path; no EDPE mode call in log — separate observation for issue draft); otherwise smooth. GOOD snapshot + xml=1 restored. |
 | ☐ | E7 | Step (T6) | | Docs: results rows + issue-draft section (fix diff + citations from research doc) | S | committed to `docs/branches/perf_fsr4-memo-on-45/` |
 
+## Backfill (2026-12-20, REV1 close-out; rows E6c–E6h were never written during run 0)
+
+Ledger backfill per REV1 card D2. Full detail: `findings-flip-exclusive-standdown.md`
+(§2/§3) and the REV1 plan/card (`plan-flip-exclusive-standdown-rev1.md`,
+`card-flip-exclusive-standdown-rev1.md`).
+
+| ✓ | # | What happened | Gate result |
+|---|---|---|---|
+| ✅ | E6c | F-C inline ejection live test (A/B vs F-A silence): flip-chain stand-down keeps Present working but breaks the display-mode settings UI (R1 repro 2/2 [LIVE e6c + USER]); control GOOD flip=0 clean | R1 established; F-C motivated |
+| ✅ | E6d | F-C live: borderless→exclusive works again [USER]; inline ResizeBuffers refused `0x887A0001` (refs held); R2 minimize stall reported [USER] | partial recovery; deferred retry motivated |
+| ✅ | E6e | Deferred Present-door retry: 674 identical refusals [LIVE e6e] ⇒ A4 root cause (ref-ownership, not timing); F-B arm re-verified complete | bounded retries motivated; A4 banked |
+| ⚠️ | E6f | Bounded-retry session: health clean, zero retry spam; "door-logging gap" reported. Hash forensics 2026-12-20: claimed build `F2C5903FE3E9` never existed (no dll artifact); E6f ran the dead-edit binary `0E5D4D605EAA` (runtime-equivalent). Gap = silent-exhaustion path, later fixed + verified live in E6g | anomaly closed via E6g |
+| ✅ | E6g | Abandon-at-bound fix (`0865AFC5A89E`) live: abandon line fires once, no spam; game-side exclusive→borderless commit still fails with F-C (all SFS hr=0, game UI reverts) ⇒ R1 softened, not fixed | abandon verified; R1 open |
+| ✅ | E6h | Stability arm (`0865AFC5A89E`, flip=1, xml=1 pre-skip): 137k frames, backend roulette exercised, "visually it looked good" [USER]; no minimize cycles ⇒ R3 uninstrumented | current install stable for daily use |
+| ✅ | REV1 F1/V1/F2 | X1 `ResizeBuffers1` experiment: built (`F6A3A4085C5C`), positive-control + keep-exclusive bench arms, both `0x887A0001`; shipped API is flat-signature (no DESC1 overload in any SDK) ⇒ cannot change swap-effect class. **X1 RED**, code reverted, worktree remnant-free + rebuilt | Q-R1 answered; A4 hardened |
+| ✅ | REV1 V4/C1 | Fresh ctest 60/61 (sole fail `upscaler_dejitter`, name-gated rig-specific); `cfg_display_mode_preskip` pass; branch `fix/flip-exclusive-standdown`: `0deeb7b` (F-A+F-B+F-C+test+CMake) + `a321ede` (A2); committed-tree dll sha256 `44B822A244CC…F1A1` | shipped state |
+
+**P1 formal amendment (P1′, adopted REV1):** P1 ("no EDPE-originated `SFS(FALSE)` in
+new code") gains one formal exception: F-C's one-time ejection `SFS(FALSE)` at
+stand-down, gated to ≤2 identified `origSetFs(..., FALSE, ...)` hits total (base-ref
+L233 legacy path + the F-C site). Gate re-verified at C1: exactly 2 identified sites
+(L242/L278 in the committed file). Rationale: E6c proved silence keeps the chain flip
+and breaks mode changes; the single controlled bounce is strictly better than either
+failure mode, bounded, and fail-open on any error.
+
 Engine sketch (E2 core, signatures valid at base ref):
 
 ```cpp
