@@ -933,6 +933,14 @@ static SettlePhase s_settle_phase = SettlePhase::Wait;
 static unsigned s_settle_counter = 0;
 static bool s_settle_savedFsr4 = false;           // captured at boot (before any step mutates selection)
 static bool s_settle_bootDone = false;            // boot sequence ran once this process
+// F6 (V5 relapse evidence, session PID 16324): the detector never saw the relapse. Two blind
+// spots: (1) s_first_parse_ever_done latches on the first parse SUCCESS, so any later stall
+// (frames 4801-29401: `no main camera latched`, evalCount frozen) is invisible to the detector;
+// (2) no_eval_streak resets while recon toggles inactive, so a stall that spans backend-inactive
+// windows (menu) never accumulates. The correct ground truth is reconstruction itself: no
+// successful present-path reconstruction while recon is selected = starved.
+static unsigned s_no_recon_streak = 0;            // presents with recon selected and no reconstruction this frame
+static unsigned s_heal_count_total = 0;           // F6: detector-heal lifetime counter (cap kHealSessionCap); s_heal_count_session keeps its resize-reset meaning
 static edpe::UpscalerBackend s_settle_savedBackend = edpe::UpscalerBackend::None;
 static edpe::UpscaleMode s_settle_savedMode = edpe::UpscaleMode::Native;
 static constexpr unsigned kSettleDelayPresents = 300;  // OPEN: measure in V5 (self-test StartDelay=300)
@@ -17494,6 +17502,46 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             if (!s_settle_savedFsr4 && upscaler.isFsr4Selected())
                 s_settle_savedFsr4 = true;
             s_recon_active_prev = recon_active_now;
+            // F6: reconstruction-stall detector. Counts presents where reconstruction is
+            // SELECTED but no successful reconstruction happened this frame - independent of
+            // first-parse latching and of evalCount (which only moves when the evaluate call is
+            // even reached; camera starvation skips it entirely). Fires the same settle-sequence
+            // heal as the evalCount detector. `s_upscale_evaluated_this_frame` is set on every
+            // successful reconstruction path and cleared each present; it is reset by the resize
+            // path together with s_last_reconstructed_frame, so it cannot be stale-true.
+            if (recon_active_now && !s_upscale_evaluated_this_frame)
+                ++s_no_recon_streak;
+            else if (!recon_active_now || s_upscale_evaluated_this_frame)
+                s_no_recon_streak = 0;
+            if (recon_active_now && !s_heal_done.load(std::memory_order_relaxed) &&
+                s_no_recon_streak >= kHealNoEvalThreshold) {
+                if (s_heal_count_total >= kHealSessionCap) {
+                    static bool s_f6_cap_logged = false;
+                    if (!s_f6_cap_logged) {
+                        s_f6_cap_logged = true;
+                        EdpeLog(L"EDPE: reconstruction-stall heal cap reached (3); no further heals");
+                    }
+                } else {
+                    ++s_heal_count_total;
+                    ++s_heal_count_session;
+                    s_heal_done.store(true, std::memory_order_relaxed);
+                    s_no_recon_streak = 0;
+                    s_no_eval_streak = 0;
+                    s_last_recon_eval_count = upscaler.evalCount();
+                    wchar_t healMsg[192];
+                    swprintf_s(healMsg,
+                        L"EDPE: reconstruction-stall heal #%u firing (no-recon streak=%u, backend=%d)",
+                        s_heal_count_total, kHealNoEvalThreshold, (int)upscaler.getBackend());
+                    EdpeLog(healMsg);
+                    // F5 sequence: full destroy -> rebuild at settled state (the self-test cycle).
+                    s_settle_savedBackend = upscaler.getBackend();
+                    s_settle_savedMode = upscaler.getMode();
+                    if (s_settle_phase == SettlePhase::Wait) {
+                        s_settle_phase = SettlePhase::Bypass;
+                        s_settle_counter = 0;
+                    }
+                }
+            }
             if (recon_active_now && !s_first_parse_ever_done.load(std::memory_order_relaxed)) {
                 const unsigned evalNow = upscaler.evalCount();
                 if (evalNow != s_last_recon_eval_count) {
@@ -17682,9 +17730,10 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                 // %60 branch double-logged). Hot-path-cheap, devMode only.
                 wchar_t smsg[256];
                 swprintf_s(smsg,
-                    L"EDPE: starvation-guard unresolved_streak=%u last_fire=%u heal_done=%d no_eval_streak=%u heals=%u token_stale=%u",
+                    L"EDPE: starvation-guard unresolved_streak=%u last_fire=%u heal_done=%d no_eval_streak=%u no_recon_streak=%u heals=%u/%u token_stale=%u",
                     s_unresolved_render_streak, s_last_standdown_fire_streak,
-                    s_heal_done.load(std::memory_order_relaxed) ? 1 : 0, s_no_eval_streak, s_heal_count_session,
+                    s_heal_done.load(std::memory_order_relaxed) ? 1 : 0, s_no_eval_streak,
+                    s_no_recon_streak, s_heal_count_total, kHealSessionCap,
                     scene_token_stale.load(std::memory_order_relaxed));
                 EdpeLog(smsg);
                 if (anomaly) --s_diag_anomaly_budget;
