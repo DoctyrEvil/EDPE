@@ -732,6 +732,8 @@ struct NvidiaStreamlineFgBackend::Impl {
 
     StreamlineStatusSnapshot snapshot{};
 
+    bool hasCachedDlssgOpts = false;  // plain bookkeeping; read only in guarded paths (SDK-less builds compile)
+
 #if defined(EDPE_ENABLE_STREAMLINE) && EDPE_ENABLE_STREAMLINE
     SlApiTable sl;
     sl::ViewportHandle viewport{0};
@@ -746,7 +748,6 @@ struct NvidiaStreamlineFgBackend::Impl {
     mutable std::mutex telemetryMutex;
     LatencyTelemetry reflexTelemetry{};
     uint64_t lastReflexStatePollTickMs = 0;
-    bool hasCachedDlssgOpts = false;
     sl::DLSSGOptions cachedDlssgOpts{};
     uint64_t setOptionsCount = 0;
     uint64_t setOptionsErrorCount = 0;
