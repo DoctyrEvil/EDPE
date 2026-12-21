@@ -712,6 +712,8 @@ void AmdUpscalerBackend::retryFsr4() {
 }
 
 bool AmdUpscalerBackend::healFsr4() {
+    if (!impl_) return false;  // F4c: symmetry with isAvailable/unavailableReason (ctor always
+                               // make_unique, so theoretical; present-thread-only call).
     if (!impl_->fsr4State.isSelected()) {
         EdpeLog(L"EDPE: FSR 4 heal skipped (FSR 4 not selected)");
         return false;

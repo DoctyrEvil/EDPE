@@ -911,14 +911,15 @@ static unsigned s_last_standdown_fire_streak = 0;  // re-arm requires real strea
 // F3a (Part 3): late-latch self-heal state. The heal fires only when reconstruction has been
 // active with ZERO successful evaluates for a long window AND the first camera parse never
 // arrived (the starvation signature); a healthy session never satisfies the conjunction.
-static bool s_first_parse_ever_done = false;         // set at the haveFirstOk transition
-static bool s_recon_active_prev = false;             // edge detector for recon-active entry
+static std::atomic<bool> s_first_parse_ever_done{false};  // F4b: render-thread write (unmap path), present-thread read
+static bool s_recon_active_prev = false;             // edge detector for recon-active entry (present-thread only)
 static unsigned long long s_recon_active_since_frame = 0;
 static unsigned s_last_recon_eval_count = 0;         // evalCount snapshot (heal baseline)
 static unsigned s_no_eval_streak = 0;                // consecutive presents, recon active, no parse, evalCount flat
-static bool s_heal_done = false;                     // one-shot per anomaly (cleared on post-heal eval growth)
+static std::atomic<bool> s_heal_done{false};         // F4b: written from both threads (point (a) clears it on render thread)
 static unsigned s_heal_count_session = 0;            // session cap: persistent eval-failure class keeps (b) live
-static constexpr unsigned kHealNoEvalThreshold = 30;    // OPEN: measure in V4
+static constexpr unsigned kHealNoEvalThreshold = 300;    // F4e: V4 attempt 1 fired at 30 during the NORMAL menu->scene
+                                                          // no-observe window; 300 must exceed it (OPEN: measure in V4 retry)
 static constexpr unsigned kHealSessionCap = 3;
 static edpe::ProjectionJitter s_last_rendered_jitter{};
 static float s_prev_eval_jitter_x = 0.0f;
@@ -10049,11 +10050,11 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 std::memcpy(&s_ustat.firstOkWords[0], local_cam932, sizeof(local_cam932));
                 std::memcpy(&s_ustat.firstOkWords[12], local_proj1080, sizeof(local_proj1080));
                 // F3b evaluation point (a): first parse EVER - closes the heal decision. The
-                // one-shot latch may still be set (starvation window crossed 30 before this
-                // parse); clear it now and re-baseline so a later anomaly can heal once more.
-                s_first_parse_ever_done = true;
-                if (s_heal_done) {
-                    s_heal_done = false;
+                // one-shot latch may still be set (starvation window crossed the threshold
+                // before this parse); clear it now and re-baseline so a later anomaly can heal
+                // once more. F4b: both flags are std::atomic<bool> (render-thread writes here).
+                s_first_parse_ever_done.store(true, std::memory_order_relaxed);
+                if (s_heal_done.exchange(false, std::memory_order_relaxed)) {
                     s_last_recon_eval_count = edpe::UpscalerManager::instance().evalCount();
                 }
             }
@@ -17474,7 +17475,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                 s_no_eval_streak = 0;
             }
             s_recon_active_prev = recon_active_now;
-            if (recon_active_now && !s_first_parse_ever_done) {
+            if (recon_active_now && !s_first_parse_ever_done.load(std::memory_order_relaxed)) {
                 const unsigned evalNow = upscaler.evalCount();
                 if (evalNow != s_last_recon_eval_count) {
                     // evaluate IS succeeding while recon active: nothing to heal, re-baseline.
@@ -17483,13 +17484,18 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                 } else {
                     ++s_no_eval_streak;
                 }
-                if (s_heal_done) {
+                if (s_heal_done.load(std::memory_order_relaxed)) {
                     // Post-heal latch: clear only on evalCount growth (successful evaluate).
                     if (upscaler.evalCount() != s_last_recon_eval_count) {
-                        s_heal_done = false;
+                        s_heal_done.store(false, std::memory_order_relaxed);
                         s_last_recon_eval_count = upscaler.evalCount();  // re-snapshot at clear (double-fire guard)
                     }
-                } else if (s_no_eval_streak >= kHealNoEvalThreshold) {
+                } else if (s_no_eval_streak >= kHealNoEvalThreshold &&
+                    s_last_reconstructed_frame == ~0ull) {
+                    // F4e: never-reconstructed evidence. V4 attempt 1 showed evalCount-flat
+                    // alone is too weak: a session that HAS reconstructed once and then
+                    // persistently starves is F2 standdown's class, not a late-latch heal
+                    // target - destroying the working-then-starved backend only churns providers.
                     if (s_heal_count_session >= kHealSessionCap) {
                         static bool s_cap_logged = false;
                         if (!s_cap_logged) {
@@ -17498,7 +17504,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                         }
                     } else {
                         ++s_heal_count_session;
-                        s_heal_done = true;
+                        s_heal_done.store(true, std::memory_order_relaxed);
                         s_no_eval_streak = 0;
                         const bool fsr4_selected = upscaler.isFsr4Selected();
                         wchar_t healMsg[160];
@@ -17528,7 +17534,7 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                             }
                         }
                         if (!healed) {
-                            s_heal_done = false;  // fault: allow the next anomaly window to try
+                            s_heal_done.store(false, std::memory_order_relaxed);  // fault: allow the next anomaly window to try
                         }
                         s_last_recon_eval_count = upscaler.evalCount();  // re-snapshot at heal (round-trip zeroes it)
                     }
@@ -17583,18 +17589,17 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             const bool stage_changed = (s_diag_prev_eval_stage != 0 && s_diag_eval_stage != s_diag_prev_eval_stage);
             const bool anomaly = (pair_anomaly || s_diag_hud_declined_draws > 0 || stage_changed) &&
                                  s_diag_anomaly_budget > 0;
-            if (rendered_frame % 60 == 0) {
+            if (rendered_frame % 60 == 0 || anomaly) {
                 // F2d: starvation-guard summary - V4 must distinguish "gate never armed" from
-                // "no anomaly". Hot-path-cheap, devMode only.
+                // "no anomaly". F4a: rides the HUD diag's single cadence branch (its own
+                // %60 branch double-logged). Hot-path-cheap, devMode only.
                 wchar_t smsg[256];
                 swprintf_s(smsg,
                     L"EDPE: starvation-guard unresolved_streak=%u last_fire=%u heal_done=%d no_eval_streak=%u heals=%u token_stale=%u",
                     s_unresolved_render_streak, s_last_standdown_fire_streak,
-                    s_heal_done ? 1 : 0, s_no_eval_streak, s_heal_count_session,
+                    s_heal_done.load(std::memory_order_relaxed) ? 1 : 0, s_no_eval_streak, s_heal_count_session,
                     scene_token_stale.load(std::memory_order_relaxed));
                 EdpeLog(smsg);
-            }
-            if (rendered_frame % 60 == 0 || anomaly) {
                 if (anomaly) --s_diag_anomaly_budget;
                 wchar_t dmsg[512];
                 swprintf_s(dmsg,
@@ -18471,12 +18476,12 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_temporal_resources_device = nullptr;
         s_last_reconstructed_frame = ~0ull;
         // F3a: full census reset - restart the heal state machine with the session.
-        s_first_parse_ever_done = false;
+        s_first_parse_ever_done.store(false, std::memory_order_relaxed);
         s_recon_active_prev = false;
         s_recon_active_since_frame = 0;
         s_last_recon_eval_count = 0;
         s_no_eval_streak = 0;
-        s_heal_done = false;
+        s_heal_done.store(false, std::memory_order_relaxed);
         s_heal_count_session = 0;
         s_last_offscreen_upscale_frame.store(~0ull, std::memory_order_relaxed);
         s_last_temporal_inputs = {};
