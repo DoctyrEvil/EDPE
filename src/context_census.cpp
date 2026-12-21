@@ -943,7 +943,11 @@ static unsigned s_no_recon_streak = 0;            // presents with recon selecte
 static unsigned s_heal_count_total = 0;           // F6: detector-heal lifetime counter (cap kHealSessionCap); s_heal_count_session keeps its resize-reset meaning
 static edpe::UpscalerBackend s_settle_savedBackend = edpe::UpscalerBackend::None;
 static edpe::UpscaleMode s_settle_savedMode = edpe::UpscaleMode::Native;
-static constexpr unsigned kSettleDelayPresents = 300;  // OPEN: measure in V5 (self-test StartDelay=300)
+static constexpr unsigned kSettleDelayPresents = 10000;  // F8: V6 verdict - boot settle at 300 presents
+                                                          // fixed nothing (user saw unhealthy pacing anyway). The self-test
+                                                          // cures at scene time, hundreds of seconds in; 300 fast-menu presents
+                                                          // (<1 s at 500+ startup fps) is not "settled". 10k + scene-presence
+                                                          // gate approximates the self-test's actual run conditions.
 static constexpr unsigned kSettleWarmPresents = 120;   // self-test WarmFrames=120
 static edpe::ProjectionJitter s_last_rendered_jitter{};
 static float s_prev_eval_jitter_x = 0.0f;
@@ -17629,7 +17633,16 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             ++s_settle_counter;
             switch (s_settle_phase) {
             case SettlePhase::Wait:
-                if (!s_settle_bootDone && s_settle_counter >= kSettleDelayPresents && !fg_busy) {
+                // F8: fire only when the game is settled AND the scene is present - self-test
+                // rule "after the upscaler has been producing frames". Scene evidence: a
+                // reconstruction succeeded at least once (s_last_reconstructed_frame set; it
+                // resets to ~0ull on resize) OR the HUD draw probe armed (reconstruction ran
+                // at least once - covers "scene entered but never reconstructed", the V6
+                // relapse class). Without this the boot sequence runs in a menu and rebuilds
+                // nothing useful.
+                if (!s_settle_bootDone && s_settle_counter >= kSettleDelayPresents && !fg_busy &&
+                    (s_last_reconstructed_frame != ~0ull ||
+                     hud_draw_probe_active.load(std::memory_order_relaxed))) {
                     s_settle_savedBackend = upscaler.getBackend();
                     s_settle_savedMode = upscaler.getMode();
                     wchar_t msg[192];
