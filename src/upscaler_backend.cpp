@@ -711,6 +711,24 @@ void AmdUpscalerBackend::retryFsr4() {
     resetHistory();
 }
 
+bool AmdUpscalerBackend::healFsr4() {
+    if (!impl_->fsr4State.isSelected()) {
+        EdpeLog(L"EDPE: FSR 4 heal skipped (FSR 4 not selected)");
+        return false;
+    }
+    // Order is mandatory: retry() returns false while engineReady_ is still set, and the
+    // engine's releaseResources() keeps its ready flag - onEngineReleased() clears it.
+    releaseFsr4Resources();
+    impl_->fsr4State.onEngineReleased();
+    if (!impl_->fsr4State.retry()) {
+        EdpeLog(L"EDPE: FSR 4 heal fault (retry not armed)");
+        return false;
+    }
+    EdpeLog(L"EDPE: retrying FSR 4 initialization");
+    resetHistory();  // same shape as retryFsr4(); lazy re-init happens at next evaluate
+    return true;
+}
+
 std::string AmdUpscalerBackend::describeProvider() const {
     const char* version = (impl_ && impl_->fsr4) ? impl_->fsr4->providerVersion() : "4";
     return fsr4::formatProviderLabel(impl_->fsr4State.label(), version);
@@ -1440,7 +1458,7 @@ void UpscalerManager::shutdown() {
     for (auto& bt : backendTiming_) {
         bt = {};
     }
-    evalCount_ = 0;
+    evalCount_.store(0, std::memory_order_relaxed);
 
     device_ = nullptr;
     context_ = nullptr;
@@ -1578,7 +1596,7 @@ bool UpscalerManager::setBackend(UpscalerBackend backend) {
     }
     currentBackendType_ = backend;
     pendingReset_ = true;
-    evalCount_ = 0;
+    evalCount_.store(0, std::memory_order_relaxed);
 
     wchar_t message[128];
     swprintf_s(message, L"EDPE: upscaler backend changed to %ls", getUpscalerBackendName(backend));
@@ -1667,9 +1685,9 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
     }
 
     const bool collectTiming =
-        (evalCount_ < 4) || telemetryTimingEnabled_.load(std::memory_order_relaxed);
+        (evalCount_.load(std::memory_order_relaxed) < 4) || telemetryTimingEnabled_.load(std::memory_order_relaxed);
     const bool collectStatusText =
-        (evalCount_ == 0) || telemetryStatusEnabled_.load(std::memory_order_relaxed);
+        (evalCount_.load(std::memory_order_relaxed) == 0) || telemetryStatusEnabled_.load(std::memory_order_relaxed);
 
     // Poll oldest GPU timestamp slot non-blockingly before reusing it (or drain in-flight slots when disabled).
     auto& slot = timingRing_[timingWriteIndex_];
@@ -1717,7 +1735,7 @@ bool UpscalerManager::evaluate(ID3D11DeviceContext* context,
         }
     }
     if (evalSuccess) {
-        ++evalCount_;
+        evalCount_.fetch_add(1, std::memory_order_relaxed);
     }
 
     if (canQueryGpu) {

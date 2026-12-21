@@ -908,6 +908,18 @@ static unsigned long long s_jitter_standdown_len = 60;
 // (jitter injected elsewhere or not at all, evaluate never ran) never armed a standdown.
 static unsigned s_unresolved_render_streak = 0;
 static unsigned s_last_standdown_fire_streak = 0;  // re-arm requires real streak growth past last fire
+// F3a (Part 3): late-latch self-heal state. The heal fires only when reconstruction has been
+// active with ZERO successful evaluates for a long window AND the first camera parse never
+// arrived (the starvation signature); a healthy session never satisfies the conjunction.
+static bool s_first_parse_ever_done = false;         // set at the haveFirstOk transition
+static bool s_recon_active_prev = false;             // edge detector for recon-active entry
+static unsigned long long s_recon_active_since_frame = 0;
+static unsigned s_last_recon_eval_count = 0;         // evalCount snapshot (heal baseline)
+static unsigned s_no_eval_streak = 0;                // consecutive presents, recon active, no parse, evalCount flat
+static bool s_heal_done = false;                     // one-shot per anomaly (cleared on post-heal eval growth)
+static unsigned s_heal_count_session = 0;            // session cap: persistent eval-failure class keeps (b) live
+static constexpr unsigned kHealNoEvalThreshold = 30;    // OPEN: measure in V4
+static constexpr unsigned kHealSessionCap = 3;
 static edpe::ProjectionJitter s_last_rendered_jitter{};
 static float s_prev_eval_jitter_x = 0.0f;
 static float s_prev_eval_jitter_y = 0.0f;
@@ -10036,6 +10048,14 @@ void STDMETHODCALLTYPE observedUnmap(ID3D11DeviceContext* context, ID3D11Resourc
                 s_ustat.haveFirstOk = true;
                 std::memcpy(&s_ustat.firstOkWords[0], local_cam932, sizeof(local_cam932));
                 std::memcpy(&s_ustat.firstOkWords[12], local_proj1080, sizeof(local_proj1080));
+                // F3b evaluation point (a): first parse EVER - closes the heal decision. The
+                // one-shot latch may still be set (starvation window crossed 30 before this
+                // parse); clear it now and re-baseline so a later anomaly can heal once more.
+                s_first_parse_ever_done = true;
+                if (s_heal_done) {
+                    s_heal_done = false;
+                    s_last_recon_eval_count = edpe::UpscalerManager::instance().evalCount();
+                }
             }
             if (!parse_ok) {
                 if (parse_fail_reason >= 0 && parse_fail_reason < 12) ++s_ustat.failReason[parse_fail_reason];
@@ -17437,6 +17457,86 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             // a streak that would arm falsely when the gate reopens.
             s_unresolved_render_streak = 0;
         }
+        // F3b (Part 3): late-latch self-heal. Evaluation point (b): every present while
+        // reconstruction is active and the first parse has NEVER happened, deciding on the
+        // just-completed frame (rendered_frame snapshot; the next-frame store is elsewhere).
+        // s_no_eval_streak increments only while that conjunction holds AND evalCount is flat;
+        // it resets the moment the conjunction breaks or evaluate succeeds (no reset rule would
+        // let 30 cumulative no-eval presents satisfy the threshold session-wide). Persistence
+        // kills the benign 1-2-frame scene-cut/source-transition blip (the recent-recon copy
+        // path returns from tryTemporalUpscale without calling evaluate).
+        {
+            auto& upscaler = edpe::UpscalerManager::instance();
+            const bool recon_active_now = upscaler.isReconstructionActive();
+            if (recon_active_now && !s_recon_active_prev) {
+                s_recon_active_since_frame = rendered_frame;
+                s_last_recon_eval_count = upscaler.evalCount();
+                s_no_eval_streak = 0;
+            }
+            s_recon_active_prev = recon_active_now;
+            if (recon_active_now && !s_first_parse_ever_done) {
+                const unsigned evalNow = upscaler.evalCount();
+                if (evalNow != s_last_recon_eval_count) {
+                    // evaluate IS succeeding while recon active: nothing to heal, re-baseline.
+                    s_last_recon_eval_count = evalNow;
+                    s_no_eval_streak = 0;
+                } else {
+                    ++s_no_eval_streak;
+                }
+                if (s_heal_done) {
+                    // Post-heal latch: clear only on evalCount growth (successful evaluate).
+                    if (upscaler.evalCount() != s_last_recon_eval_count) {
+                        s_heal_done = false;
+                        s_last_recon_eval_count = upscaler.evalCount();  // re-snapshot at clear (double-fire guard)
+                    }
+                } else if (s_no_eval_streak >= kHealNoEvalThreshold) {
+                    if (s_heal_count_session >= kHealSessionCap) {
+                        static bool s_cap_logged = false;
+                        if (!s_cap_logged) {
+                            s_cap_logged = true;
+                            EdpeLog(L"EDPE: starvation heal session cap reached (3); no further heals");
+                        }
+                    } else {
+                        ++s_heal_count_session;
+                        s_heal_done = true;
+                        s_no_eval_streak = 0;
+                        const bool fsr4_selected = upscaler.isFsr4Selected();
+                        wchar_t healMsg[160];
+                        swprintf_s(healMsg,
+                            L"EDPE: starvation heal #%u firing (no-eval streak=%u, recon since frame %llu, mode=%ls)",
+                            s_heal_count_session, kHealNoEvalThreshold, s_recon_active_since_frame,
+                            fsr4_selected ? L"FSR4" : L"backend round-trip");
+                        EdpeLog(healMsg);
+                        bool healed = false;
+                        if (fsr4_selected) {
+                            upscaler.healFsr4(&healed);  // release -> onEngineReleased -> retry (mandatory order)
+                        } else {
+                            // F3d: destroy+recreate via setBackend(None)->setBackend(saved). The
+                            // round-trip restores the backend but NOT the mode: capture + restore.
+                            const edpe::UpscalerBackend saved = upscaler.getBackend();
+                            const edpe::UpscaleMode savedMode = upscaler.getMode();
+                            upscaler.setBackend(edpe::UpscalerBackend::None);
+                            if (upscaler.setBackend(saved)) {
+                                healed = true;  // setMode returns true for unchanged mode (expected, not a fault)
+                                if (!upscaler.setMode(savedMode)) {
+                                    EdpeLog(L"EDPE: starvation heal fault (mode restore rejected)");
+                                }
+                            } else if (upscaler.setBackend(saved)) {
+                                healed = true;  // one re-set attempt (backend became available again)
+                            } else {
+                                EdpeLog(L"EDPE: starvation heal fault (backend restore failed; staying on None)");
+                            }
+                        }
+                        if (!healed) {
+                            s_heal_done = false;  // fault: allow the next anomaly window to try
+                        }
+                        s_last_recon_eval_count = upscaler.evalCount();  // re-snapshot at heal (round-trip zeroes it)
+                    }
+                }
+            } else {
+                s_no_eval_streak = 0;
+            }
+        }
         s_probe_seen_this_frame = false;
         s_ustat = UnmapFrameStats{};
         if (!s_upscale_evaluated_this_frame) {
@@ -17485,12 +17585,12 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                                  s_diag_anomaly_budget > 0;
             if (rendered_frame % 60 == 0) {
                 // F2d: starvation-guard summary - V4 must distinguish "gate never armed" from
-                // "no anomaly". Hot-path-cheap, devMode only. no_eval_streak/heal fields belong
-                // to Part 3 (rendered as 0 until F3 lands).
+                // "no anomaly". Hot-path-cheap, devMode only.
                 wchar_t smsg[256];
                 swprintf_s(smsg,
-                    L"EDPE: starvation-guard unresolved_streak=%u last_fire=%u heal_done=0 no_eval_streak=0 token_stale=%u",
+                    L"EDPE: starvation-guard unresolved_streak=%u last_fire=%u heal_done=%d no_eval_streak=%u heals=%u token_stale=%u",
                     s_unresolved_render_streak, s_last_standdown_fire_streak,
+                    s_heal_done ? 1 : 0, s_no_eval_streak, s_heal_count_session,
                     scene_token_stale.load(std::memory_order_relaxed));
                 EdpeLog(smsg);
             }
@@ -18370,6 +18470,14 @@ void ContextCensusOnSwapChainRelease(IUnknown* object) {
         s_last_reconstructed_output.Reset();
         s_temporal_resources_device = nullptr;
         s_last_reconstructed_frame = ~0ull;
+        // F3a: full census reset - restart the heal state machine with the session.
+        s_first_parse_ever_done = false;
+        s_recon_active_prev = false;
+        s_recon_active_since_frame = 0;
+        s_last_recon_eval_count = 0;
+        s_no_eval_streak = 0;
+        s_heal_done = false;
+        s_heal_count_session = 0;
         s_last_offscreen_upscale_frame.store(~0ull, std::memory_order_relaxed);
         s_last_temporal_inputs = {};
         s_last_temporal_inputs_frame = ~0ull;

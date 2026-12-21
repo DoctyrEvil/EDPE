@@ -181,6 +181,12 @@ public:
     void setFsr4Selected(bool selected);
     // Explicit user retry after FSR 4 failed to initialize or was disabled by failures.
     void retryFsr4();
+    // Automatic starvation heal: releaseFsr4Resources -> fsr4State.onEngineReleased -> retryFsr4,
+    // in that mandatory order (retry() returns false while engineReady_ is still set). No-op +
+    // log when FSR4 is not selected. Returns true when the heal chain actually ran (selection ok
+    // and retry armed; false = silent no-op, caller must not count it). NEVER route this through
+    // setFsr4Selected(false) (its false leg already releases -> double destroy).
+    bool healFsr4();
     bool isFsr4Selected() const;
     // True when FSR 4 is selected and its engine is initialized and not disabled by failures.
     bool isFsr4Running() const;
@@ -424,6 +430,11 @@ public:
     void setFsr4Selected(bool selected);
     void retryFsr4() { amdBackend_.retryFsr4(); pendingReset_ = true; }
     bool isFsr4Selected() const { return amdBackend_.isFsr4Selected(); }
+    // Automatic starvation heal (card fix/starvation-scene-token, F3): destroy the FSR4 engine
+    // and re-arm lazy initialization. Census cannot touch private fsr4State; this entry keeps
+    // the mandatory order release -> onEngineReleased -> retry (retry() no-ops while the engine
+    // still reports ready). No-op with a log when FSR4 is not selected.
+    void healFsr4(bool* healed = nullptr) { const bool was = amdBackend_.healFsr4(); if (healed) *healed = was; if (was) pendingReset_ = true; }
     bool isFsr4Running() const { return amdBackend_.isFsr4Running(); }
     // FSR 4 can be offered: the FSR backend is usable, the signed DLLs are present beside the proxy and the
     // startup probe found a 4.x provider.
@@ -436,7 +447,9 @@ public:
         return currentBackendType_ != UpscalerBackend::None && currentMode_ != UpscaleMode::Native;
     }
 
-    bool hasEvaluated() const { return evalCount_ > 0; }
+    bool hasEvaluated() const { return evalCount_.load(std::memory_order_relaxed) > 0; }
+    // Starvation-heal snapshot source (F3): render thread increments, present thread reads.
+    unsigned evalCount() const { return evalCount_.load(std::memory_order_relaxed); }
 
     // Dispatches temporal reconstruction. Fails open on any error.
     bool evaluate(ID3D11DeviceContext* context,
@@ -564,7 +577,7 @@ private:
     GpuTimingSlot timingRing_[kTimingRingSize]{};
     size_t timingWriteIndex_ = 0;
     float lastGpuTimeMs_ = 0.0f;
-    unsigned evalCount_{0};
+    std::atomic<unsigned> evalCount_{0};  // render-thread writes, present-thread reads (F3 heal snapshot)
     std::atomic<bool> telemetryTimingEnabled_{false};
     std::atomic<bool> telemetryStatusEnabled_{false};
 
