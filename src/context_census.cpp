@@ -903,6 +903,11 @@ inline void resetAllCb0JitterState() {
     s_clean_cb0_cache.reset();
 }
 static unsigned long long s_jitter_standdown_len = 60;
+// F2a: skip-driven standdown counter (Part 2). The existing s_unreconstructed_jitter_streak
+// only advances when jitter injection was recorded this frame, so a starved reconstruction
+// (jitter injected elsewhere or not at all, evaluate never ran) never armed a standdown.
+static unsigned s_unresolved_render_streak = 0;
+static unsigned s_last_standdown_fire_streak = 0;  // re-arm requires real streak growth past last fire
 static edpe::ProjectionJitter s_last_rendered_jitter{};
 static float s_prev_eval_jitter_x = 0.0f;
 static float s_prev_eval_jitter_y = 0.0f;
@@ -17370,6 +17375,8 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             s_jitter_standdown_until.store(0, std::memory_order_relaxed);
             s_jitter_standdown_len = 2;
             s_unreconstructed_jitter_streak = 0;
+            s_unresolved_render_streak = 0;      // F2b: per-anomaly reset (else 8 > 8 blocks later fires)
+            s_last_standdown_fire_streak = 0;    // F2b: keep re-arm gate meaningful after recovery
         } else if (s_jitter_injected_frame == rendered_frame &&
             !s_jitter_debug_view.load(std::memory_order_relaxed) &&
             !s_hud_debug_view.load(std::memory_order_relaxed) &&
@@ -17390,6 +17397,45 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
                     EdpeLog(standdown_msg);
                 }
             }
+        }
+        // F2b (Part 2): skip-driven standdown. Arms when reconstruction is active but produced
+        // no successful reconstruction this frame - WITHOUT requiring injection recorded on the
+        // old branch's s_jitter_injected_frame term (that is the starvation defect: skipped
+        // frames record no injection, so the old streak never moved). Evaluated independently
+        // of ContextCensusIsJitterActive(): that gate's own standdown term would freeze this
+        // streak during our own standdown and re-fire the frame after it ends.
+        if (s_last_reconstructed_frame != rendered_frame &&
+            jitter_enabled.load(std::memory_order_relaxed) &&
+            !(last_present_frame.load(std::memory_order_relaxed) < s_jitter_standdown_until.load(std::memory_order_relaxed)) &&
+            edpe::UpscalerManager::instance().isReconstructionActive() &&
+            !edpe::cobra_camera::frameWindow().mapModeActive.load(std::memory_order_relaxed) &&
+            s_last_reconstructed_frame != ~0ull) {
+            if (s_jitter_debug_view.load(std::memory_order_relaxed) ||
+                s_hud_debug_view.load(std::memory_order_relaxed) ||
+                jitter_test_override.load(std::memory_order_relaxed)) {
+                // Exemptions: no arming during debug views/override, and reset so a streak at 7
+                // under override cannot arm instantly the moment the override clears.
+                s_unresolved_render_streak = 0;
+            } else if (s_probe_seen_this_frame && !s_has_staged_camera) {
+                // Probe-only frame with no staged camera: skip increment (mirrors old branch).
+            } else if (++s_unresolved_render_streak >= 8 &&
+                s_unresolved_render_streak > s_last_standdown_fire_streak) {
+                const unsigned long long standdown_frames = s_jitter_standdown_len;
+                s_jitter_standdown_until.store(rendered_frame + standdown_frames, std::memory_order_relaxed);
+                s_last_standdown_fire_streak = s_unresolved_render_streak;
+                // No len ramp here: the existing branch owns the 2->64 back-off; this branch
+                // uses len as-is (inits 60, reset to 2 only on first reconstruction success).
+                if (s_unresolved_render_streak == 8 || s_unresolved_render_streak % 32 == 0) {
+                    wchar_t unresolved_msg[200];
+                    swprintf_s(unresolved_msg, L"EDPE: jitter stood down for %llu frames (unresolved streak=%u)",
+                        standdown_frames, s_unresolved_render_streak);
+                    EdpeLog(unresolved_msg);
+                }
+            }
+        } else if (s_last_reconstructed_frame != rendered_frame) {
+            // Gate terms false (map/GUI visit, pre-latch discovery window): do not accumulate
+            // a streak that would arm falsely when the gate reopens.
+            s_unresolved_render_streak = 0;
         }
         s_probe_seen_this_frame = false;
         s_ustat = UnmapFrameStats{};
@@ -17437,6 +17483,17 @@ void ContextCensusOnPresent(IDXGISwapChain* swap_chain, unsigned long long frame
             const bool stage_changed = (s_diag_prev_eval_stage != 0 && s_diag_eval_stage != s_diag_prev_eval_stage);
             const bool anomaly = (pair_anomaly || s_diag_hud_declined_draws > 0 || stage_changed) &&
                                  s_diag_anomaly_budget > 0;
+            if (rendered_frame % 60 == 0) {
+                // F2d: starvation-guard summary - V4 must distinguish "gate never armed" from
+                // "no anomaly". Hot-path-cheap, devMode only. no_eval_streak/heal fields belong
+                // to Part 3 (rendered as 0 until F3 lands).
+                wchar_t smsg[256];
+                swprintf_s(smsg,
+                    L"EDPE: starvation-guard unresolved_streak=%u last_fire=%u heal_done=0 no_eval_streak=0 token_stale=%u",
+                    s_unresolved_render_streak, s_last_standdown_fire_streak,
+                    scene_token_stale.load(std::memory_order_relaxed));
+                EdpeLog(smsg);
+            }
             if (rendered_frame % 60 == 0 || anomaly) {
                 if (anomaly) --s_diag_anomaly_budget;
                 wchar_t dmsg[512];
