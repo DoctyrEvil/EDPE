@@ -48,6 +48,12 @@ struct HookTable {
     bool waitableEnabled = false;
     bool presentTearingBlocked = false;
     bool needsResizeAfterFullscreen = false;
+    bool exclusiveSeen = false;  // PRES-01 stand-down: chain entered exclusive fullscreen
+                                 // at least once; auto-resize/recovery disabled permanently
+    bool pendingEjectResize = false;  // F-C deferred: ejection ResizeBuffers was refused at
+                                      // detection (back-buffer refs still held); retry at the
+                                      // next real Present, bounded by ejectResizeRetries
+    int ejectResizeRetries = 0;       // remaining deferred-resize retries (16 after a refusal)
     UINT flipBufferCount = 0;
     uint64_t resizeGen = 0;
     edpe::WaitableSwapChainController waitable;
@@ -250,6 +256,154 @@ bool tryRecoverFlipSwapChainAfterFullscreen(IDXGISwapChain* swap_chain, HookTabl
     return false;
 }
 
+// F-C: one-time controlled ejection at stand-down, flip-model chains only.
+// Evidence (E6c A/B): a chain left in DXGI_SWAP_EFFECT_FLIP_DISCARD after the
+// exclusive transition keeps working for Present (E6b: 14 entries, zero failures)
+// but breaks the game's display-mode settings UI (cannot switch modes; repro 2/2
+// with stand-down silence, clean on GOOD bitblt chain). DXGI mode changes are not
+// supported on flip-model swapchains, so the single transition back to windowed is
+// done here - once, at a known-good moment - and the chain returns to bitblt,
+// restoring mode-changeability for the rest of the session. Cost: one extra
+// windowed bounce at first exclusive entry; benefit: no flicker loop, working UI.
+// E6d evidence: the inline ResizeBuffers here is refused (0x887A0001) because
+// back-buffer refs are still held at detection time; the resize therefore gets a
+// deferred retry at the next real Present (see pendingEjectResize in the Present
+// observer), where the overlay-release and OM-restore timing has historically
+// allowed the same sanitized resize to succeed.
+void ejectFlipChainToWindowed(IDXGISwapChain* swap_chain, HookTable* tbl) {
+    const auto origSetFs = reinterpret_cast<SetFullscreenStateFn>(tbl->original[kSetFullscreenState]);
+    const HRESULT fsHr = origSetFs(swap_chain, FALSE, nullptr);
+
+    // Flush pipeline state before the resize: same pattern as the legacy recovery.
+    ID3D11Device* dev = nullptr;
+    if (SUCCEEDED(swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) && dev) {
+        ID3D11DeviceContext* ctx = nullptr;
+        dev->GetImmediateContext(&ctx);
+        if (ctx) {
+            {
+                ScopedInternalOmBypass omBypass;
+                ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            }
+            ctx->Flush();
+            ctx->Release();
+        }
+        dev->Release();
+    }
+
+    // Recreate as bitblt: DISCARD/2, tearing off. Keep ALLOW_MODE_SWITCH (mode
+    // changes are the whole point) and GDI_COMPATIBLE (Cobra requested it; dropping
+    // it is E_INVALIDARG). Deliberately NOT sanitizeD3d11FlipResizeParams - that
+    // helper keeps flip semantics (same-mode resize path); DXGI refuses a
+    // flip->bitblt ResizeBuffers outright (0x887A0001, E6e evidence: the game holds
+    // back-buffer refs permanently, so no third-party timing satisfies the resize
+    // duty). Retry is bounded (E6e logged 674 identical failures before the bound).
+    DXGI_SWAP_CHAIN_DESC scDesc{};
+    UINT rFlags = SUCCEEDED(swap_chain->GetDesc(&scDesc)) ? scDesc.Flags : 0u;
+    rFlags &= ~(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING |
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+    UINT rCount = 0u;
+
+    const auto origResize = reinterpret_cast<ResizeBuffersFn>(tbl->original[kResizeBuffers]);
+    const HRESULT rzHr = origResize(swap_chain, 0, 0, 0, DXGI_FORMAT_UNKNOWN, rFlags);
+    if (SUCCEEDED(rzHr)) {
+        ++tbl->resizeGen;
+        tbl->pendingEjectResize = false;
+    } else {
+        // Resize refused (refs held, or effect-class change refused): retry at the
+        // next real Present, bounded (see tryFinishEjectResize). There is no
+        // effect-class change API: IDXGISwapChain5/ChangeBackBufferDesc does not
+        // exist in any shipped DXGI (checked SDK 10.0.26100.0 headers).
+        tbl->pendingEjectResize = true;
+        tbl->ejectResizeRetries = 16;
+
+
+    }
+
+    s_observedExclusiveFullscreen.store(false, std::memory_order_release);
+    wchar_t ejMsg[256]{};
+    swprintf_s(ejMsg, L"EDPE: PRES-01 stand-down ejection: flip chain returned to windowed "
+               L"once for display-mode support (SFS(FALSE) hr=0x%08X, ResizeBuffers hr=0x%08X, "
+               L"resize deferred to next Present, swapchain=%p)",
+               static_cast<unsigned>(fsHr), static_cast<unsigned>(rzHr), swap_chain);
+    EdpeLog(ejMsg);
+}
+
+// F-C deferred retry: runs at the door position in the Present observer, after the
+// overlay back-buffer release and before Cobra's Present. Bounded retries (the E6e
+// session proved the refusal is persistent on this driver: 674 identical failures,
+// refs held by the game itself), then gives up with one final log line. On success
+// the chain becomes bitblt DISCARD/2 and mode changes work for the rest of the session.
+void tryFinishEjectResize(IDXGISwapChain* swap_chain, HookTable* tbl) {
+    tbl->pendingEjectResize = false;
+
+    ID3D11Device* dev = nullptr;
+    if (SUCCEEDED(swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) && dev) {
+        ID3D11DeviceContext* ctx = nullptr;
+        dev->GetImmediateContext(&ctx);
+        if (ctx) {
+            {
+                ScopedInternalOmBypass omBypass;
+                ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            }
+            ctx->Flush();
+            ctx->Release();
+        }
+        dev->Release();
+    }
+
+    // Same bitblt recreation as ejectFlipChainToWindowed (no flip-class flags;
+    // sanitizeD3d11FlipResizeParams would keep the chain in the flip class).
+    DXGI_SWAP_CHAIN_DESC scDesc{};
+    UINT rFlags = SUCCEEDED(swap_chain->GetDesc(&scDesc)) ? scDesc.Flags : 0u;
+    rFlags &= ~(static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) |
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING |
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE);
+    UINT rCount = 0u;
+
+    const auto origResize = reinterpret_cast<ResizeBuffersFn>(tbl->original[kResizeBuffers]);
+    const HRESULT rzHr = origResize(swap_chain, 0, 0, 0, DXGI_FORMAT_UNKNOWN, rFlags);
+    if (SUCCEEDED(rzHr)) {
+        ++tbl->resizeGen;
+        wchar_t ejMsg[224]{};
+        swprintf_s(ejMsg, L"EDPE: PRES-01 stand-down ejection deferred ResizeBuffers succeeded (swapchain=%p)",
+            swap_chain);
+        EdpeLog(ejMsg);
+    } else if (tbl->ejectResizeRetries > 0) {
+        --tbl->ejectResizeRetries;
+        if (tbl->ejectResizeRetries == 0) {
+            // Bound exhausted: give up quietly from here on (the E6e session proved the
+            // refusal is persistent: 674 identical failures). One final line only.
+            tbl->pendingEjectResize = false;
+            wchar_t ejMsg[256]{};
+            swprintf_s(ejMsg, L"EDPE: PRES-01 stand-down ejection resize abandoned after retries "
+                       L"(hr=0x%08X, swapchain=%p): game holds back-buffer refs; staying flip windowed "
+                       L"(partial display-mode support)",
+                       static_cast<unsigned>(rzHr), swap_chain);
+            EdpeLog(ejMsg);
+        } else {
+            tbl->pendingEjectResize = true;  // retry at the next real Present
+        }
+    } else {
+        tbl->pendingEjectResize = false;
+    }
+}
+
+void armExclusiveStandDown(IDXGISwapChain* swap_chain, HookTable* tbl, const wchar_t* cause) {
+    if (tbl->exclusiveSeen) return;
+    tbl->exclusiveSeen = true;
+    // Disarm any door armed before/between detection events: the recovery resize is
+    // exactly what must never run again on a stood-down chain (flicker guard).
+    tbl->needsResizeAfterFullscreen = false;
+    wchar_t sdMsg[192]{};
+    swprintf_s(sdMsg, L"EDPE: PRES-01 stand-down: exclusive fullscreen observed (%s, "
+               L"swapchain=%p); auto-resize/recovery disabled for this swapchain (flicker guard)",
+               cause, swap_chain);
+    EdpeLog(sdMsg);
+    // F-C: flip-model chains additionally get the one-time controlled ejection.
+    if (tbl->flipUpgraded) ejectFlipChainToWindowed(swap_chain, tbl);
+}
+
 HRESULT STDMETHODCALLTYPE observedSetFullscreenState(IDXGISwapChain* swap_chain,
     BOOL fullscreen, IDXGIOutput* target) {
     auto* tbl = tableOf(swap_chain);
@@ -271,7 +425,14 @@ HRESULT STDMETHODCALLTYPE observedSetFullscreenState(IDXGISwapChain* swap_chain,
 
     if (SUCCEEDED(hr)) {
         s_observedExclusiveFullscreen.store(fullscreen != FALSE, std::memory_order_release);
-        if ((tbl->flipUpgraded || tbl->nativeFlipModel) && tbl->resizeGen == rzGenBefore) {
+        if (fullscreen != FALSE) {
+            // PRES-01 stand-down: unconditional on flip class - a chain that ever saw
+            // exclusive is stood down (doors #1/#2 in the Present observer), so
+            // native-flip chains also lose post-SFS auto-resize - accepted: that resize
+            // is the platform-refused call (0x887A0001 on this driver; research doc).
+            armExclusiveStandDown(swap_chain, tbl, L"SetFullscreenState");
+        } else if ((tbl->flipUpgraded || tbl->nativeFlipModel) && tbl->resizeGen == rzGenBefore) {
+            // Trigger only on return-to-windowed; never armed into an exclusive transition.
             tbl->needsResizeAfterFullscreen = true;
         }
     }
@@ -390,10 +551,37 @@ void observeSwapChain(IDXGISwapChain* swap_chain,
                       UINT flipBufferCount = 0,
                       bool waitableEnabled = false);
 
+// PRES-01 config pre-skip (advisory, P4): Elite's own DisplaySettings.xml says the
+// player prefers exclusive fullscreen (fullScreen==1), where a windowed-created flip
+// chain gets poisoned by the exclusive transition (research doc: post-SFS resize is
+// refused on this platform). Skip the upgrade before it happens. Runtime detection
+// (exclusiveSeen stand-down) remains the guarantee; this only avoids creating a chain
+// that would be stood down anyway. Ordering note: runs at swapchain creation, before
+// the first-Present Config::load() - the xml read here is independent of ini load.
+bool eliteExclusivePreferred() {
+    const auto disp = edpe::Config::readEliteDisplaySettings();  // cached, 250 ms throttle;
+                                                                 // invalid outside the Elite
+                                                                 // process and on unreadable
+                                                                 // xml (valid=false)
+    return disp.valid && disp.fullScreen == 1;                   // 1 = Exclusive Fullscreen
+}
+
+// Inputs of the pre-skip decision, recorded for the one-time factory-hook log (the
+// generic skipMsg path keys on env.flipOptIn and would otherwise conflate this cause
+// with "D3D11FlipModel=0").
+struct FlipPreSkipInfo {
+    bool exclusivePreferred = false;
+    int xmlFullScreen = -1;  // -1 = unknown/invalid
+};
+FlipPreSkipInfo g_flipPreSkipInfo{};
+
 edpe::D3d11FlipEnv buildFlipEnvForFactory(IUnknown* factory) {
     const auto& cfg = edpe::Config::instance();
     edpe::D3d11FlipEnv env{};
-    env.flipOptIn = cfg.latencyD3d11FlipModel;
+    g_flipPreSkipInfo.exclusivePreferred = eliteExclusivePreferred();
+    g_flipPreSkipInfo.xmlFullScreen =
+        edpe::Config::readEliteDisplaySettings().fullScreen;  // cached read, same tick
+    env.flipOptIn = cfg.latencyD3d11FlipModel && !g_flipPreSkipInfo.exclusivePreferred;
     env.waitableOptIn = cfg.latencyD3d11FlipModel && cfg.latencyWaitableSwapChain;
     env.bufferCount = cfg.latencyFlipBufferCount;
     env.isWine = edpe::isRunningUnderWine();
@@ -419,6 +607,20 @@ void logFlipUpgradeResult(const wchar_t* tag,
                           const edpe::D3d11FlipEnv& env,
                           const edpe::D3d11FlipUpgradeResult& flipRes,
                           HRESULT result) {
+    if (g_flipPreSkipInfo.exclusivePreferred) {
+        // One-time per process: distinguish config pre-skip from ini opt-out (both
+        // surface as flipOptIn=false); prints both decision inputs.
+        static bool s_preskipLogged = false;
+        if (!s_preskipLogged) {
+            s_preskipLogged = true;
+            wchar_t preMsg[224]{};
+            swprintf_s(preMsg,
+                L"EDPE: PRES-01 D3D11 Flip Model pre-skip: game display mode exclusive "
+                L"(DisplaySettings.xml fullScreen=%d, ini opt-in=%d); upgrade disabled",
+                g_flipPreSkipInfo.xmlFullScreen, edpe::Config::instance().latencyD3d11FlipModel ? 1 : 0);
+            EdpeLog(preMsg);
+        }
+    }
     if (!flipRes.upgraded && env.flipOptIn && flipRes.skipReason) {
         wchar_t skipMsg[224]{};
         swprintf_s(skipMsg, L"EDPE: PRES-01 D3D11 Flip Model%ls skipped/fallback: %ls (hr=0x%08X)",
@@ -621,6 +823,13 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
             exclusiveFs = FAILED(fsHr) || (isFs != FALSE);
         }
         if (outExclusiveFs) *outExclusiveFs = exclusiveFs;
+        // PRES-01 stand-down belt: GetFullscreenState already runs per Present here, so
+        // this costs nothing extra. Covers chains that never see a successful hooked
+        // SetFullscreenState(TRUE): created already-exclusive, attach paths, and SFS
+        // calls that fail after the mode actually changed. Log fires once per chain.
+        if (exclusiveFs && !(inFlags & DXGI_PRESENT_TEST)) {
+            armExclusiveStandDown(swap_chain, tbl, L"GetFullscreenState belt");
+        }
         return edpe::sanitizeD3d11FlipPresentFlags(
             tearingEnabled, sync_interval, inFlags, exclusiveFs, tbl->presentTearingBlocked);
     };
@@ -732,11 +941,16 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
         bool exclusiveFs = false;
         UINT presentFlags = resolvePresentFlags(flags, &exclusiveFs);
         bool recoveredThisFrame = false;
-        if (tbl->needsResizeAfterFullscreen && (flipUpgraded || nativeFlipModel) && !(flags & DXGI_PRESENT_TEST)) {
+        if (tbl->needsResizeAfterFullscreen && !tbl->exclusiveSeen && (flipUpgraded || nativeFlipModel) && !(flags & DXGI_PRESENT_TEST)) {
             recoveredThisFrame = true;
             if (tryRecoverFlipSwapChainAfterFullscreen(swap_chain, tbl, exclusiveFs)) {
                 presentFlags = resolvePresentFlags(flags, &exclusiveFs);
             }
+        }
+        if (tbl->pendingEjectResize && !(flags & DXGI_PRESENT_TEST)) {
+            // F-C deferred ejection resize (see tryFinishEjectResize): retry after the
+            // overlay back-buffer release; not counted as recovery (no flicker doors).
+            tryFinishEjectResize(swap_chain, tbl);
         }
         s_observedExclusiveFullscreen.store(exclusiveFs, std::memory_order_release);
 
@@ -757,6 +971,7 @@ HRESULT observedPresentCommon(IDXGISwapChain* swap_chain, UINT sync_interval, UI
             result = callOriginalPresent(presentFlags);
         }
         if (result == DXGI_ERROR_INVALID_CALL &&
+            !tbl->exclusiveSeen &&
             (flipUpgraded || nativeFlipModel) &&
             !recoveredThisFrame &&
             !(flags & DXGI_PRESENT_TEST)) {

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.25)
+﻿cmake_minimum_required(VERSION 3.25)
 project(EDPE LANGUAGES CXX)
 
 # Ensure compatibility with Wine/Proton builtin MSVCP140.dll and pre-14.40 VC++ runtimes
@@ -447,6 +447,11 @@ enable_testing()
 add_executable(temporal_math_test tests/temporal_math.cpp)
 target_compile_features(temporal_math_test PRIVATE cxx_std_20)
 target_include_directories(temporal_math_test PRIVATE src)
+add_executable(cfg_display_mode_preskip_test tests/cfg_display_mode_preskip_test.cpp)
+target_compile_features(cfg_display_mode_preskip_test PRIVATE cxx_std_20)
+target_compile_definitions(cfg_display_mode_preskip_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(cfg_display_mode_preskip_test PRIVATE src)
+add_test(NAME cfg_display_mode_preskip COMMAND cfg_display_mode_preskip_test)
 add_test(NAME temporal_math COMMAND temporal_math_test)
 add_executable(camera_delta_test tests/camera_delta.cpp)
 target_compile_features(camera_delta_test PRIVATE cxx_std_20)
